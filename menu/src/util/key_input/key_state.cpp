@@ -67,4 +67,14 @@ namespace base::menu::util {
       }
     }
   }
+
+  std::vector<std::uint32_t> KeyState::GetRegisteredKeys() const {
+    std::vector<std::uint32_t> keys;
+    common::concurrency::ScopedSpinlock lock(spinlock_);
+    for (const auto& key : key_registry_ | std::views::keys) {
+      keys.push_back(key);
+    }
+
+    return keys;
+  }
 }

@@ -8,6 +8,7 @@
 #include <enchantum/enchantum.hpp>
 
 #include "../options/option_registry.hpp"
+#include "../ui/menu_renderer.hpp"
 
 namespace base::menu::hotkey {
   namespace {
@@ -16,6 +17,16 @@ namespace base::menu::hotkey {
     }
 
     bool ShouldIgnoreKey(const std::uint32_t vk_key) {
+      static auto menu_ui_keys = ankerl::unordered_dense::set<std::uint32_t>();
+      if (menu_ui_keys.empty() && ui::kMENU_RENDERER) {
+        const auto registered_keys = ui::kMENU_RENDERER->GetRegisteredKeys();
+        menu_ui_keys.insert(registered_keys.begin(), registered_keys.end());
+      }
+      
+      if (menu_ui_keys.contains(vk_key)) {
+        return true;
+      }
+
       switch (vk_key) {
         case VK_LWIN:
         case VK_RWIN:
@@ -29,8 +40,6 @@ namespace base::menu::hotkey {
         case VK_SHIFT:
         case VK_CONTROL:
         case VK_MENU:
-        case VK_F11:
-        case VK_F12:
           return true;
         default:
           return false;

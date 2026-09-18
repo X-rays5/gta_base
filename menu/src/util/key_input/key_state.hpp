@@ -57,8 +57,14 @@ namespace base::menu::util {
      */
     void KeyUp(std::uint32_t vk_key, ModifierKey modifier) override;
 
+    /**
+     * Returns a vector containing the virtual key codes of all registered keys.
+     * @return A vector containing the virtual key codes of all registered keys.
+     */
+    std::vector<std::uint32_t> GetRegisteredKeys() const;
+
   private:
-    common::concurrency::Spinlock spinlock_;
+    mutable common::concurrency::Spinlock spinlock_;
     std::size_t key_event_handler_id_{};
     std::chrono::milliseconds cooldown_ms_{};
     ankerl::unordered_dense::map<std::uint32_t, KeyStateData> key_registry_;

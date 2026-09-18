@@ -150,6 +150,19 @@ namespace base::menu::ui {
       return ui_props_.theme->menu_ui_scale;
     }
 
+    std::vector<std::uint32_t> GetRegisteredKeys() const {
+      std::vector<std::uint32_t> keys;
+      const auto menu_ui_keys = menu_ui_key_state_.GetRegisteredKeys();
+      const auto navigation_keys = menu_ui_navigation.GetRegisteredKeys();
+      const auto option_interaction_keys = option_interaction.GetRegisteredKeys();
+
+      keys.insert(keys.end(), menu_ui_keys.begin(), menu_ui_keys.end());
+      keys.insert(keys.end(), navigation_keys.begin(), navigation_keys.end());
+      keys.insert(keys.end(), option_interaction_keys.begin(), option_interaction_keys.end());
+
+      return keys;
+    }
+
   private:
     /**
      * The submenu on top of the stack, or null when the stack is empty or names one that is not

@@ -60,8 +60,8 @@ namespace base::menu::options {
     }
 
     virtual void execute(std::shared_ptr<argparse::ArgumentParser> args) override final {
-      DispatchToOptionThread([this] {
-        runCommand(std::make_shared<argparse::ArgumentParser>());
+      DispatchToOptionThread([this, &args] {
+        runCommand(args);
       });
     }
 
