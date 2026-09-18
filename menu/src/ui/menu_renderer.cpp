@@ -47,7 +47,7 @@ namespace base::menu::ui {
       if (!kMENU_RENDERER)
         return;
 
-      if (kMENU_RENDERER->menu_ui_key_state_.WasKeyPressed(VK_F4)) {
+      if (kMENU_RENDERER->menu_ui_key_state_.WasKeyPressed(VK_INSERT)) {
         if (kMENU_RENDERER->is_menu_opened_) {
           kMENU_RENDERER->CloseMenu();
         } else {
