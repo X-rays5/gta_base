@@ -19,5 +19,6 @@ include(../vendor/minicoropp.cmake)
 include(../vendor/stb.cmake)
 include(../vendor/unordered_dense.cmake)
 include(../vendor/xorstr.cmake)
+include(../vendor/sdl3.cmake)
 
 set(PROJECT_NAME ${PROJECT_NAME_COPY})

@@ -246,6 +246,8 @@ add_library(${PROJECT_NAME}_core OBJECT
         src/options/opt/self/teleport/teleport_to_last_vehicle.hpp
         src/game/streaming.cpp
         src/game/streaming.hpp
+        src/sdl/sdl_event.cpp
+        src/sdl/sdl_event.hpp
 )
 add_library(base::${PROJECT_NAME}_core ALIAS ${PROJECT_NAME}_core)
 

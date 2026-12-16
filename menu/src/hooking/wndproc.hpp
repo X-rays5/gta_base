@@ -32,7 +32,7 @@ namespace base::menu::hooking {
     public:
       explicit ConcreteHandler(const Handler& handler) : handler_(handler) {}
 
-      void Call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) override {
+      virtual void Call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) override {
         // Handle different types of handlers
         if constexpr (std::is_pointer_v<Handler> && std::is_base_of_v<WndProcEventListener, std::remove_pointer_t<Handler>>) {
           // It's a WndProcEventListener pointer

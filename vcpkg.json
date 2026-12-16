@@ -10,7 +10,6 @@
         "win32-binding"
       ]
     },
-    "sdl3",
     "zydis",
     "openssl"
   ]
