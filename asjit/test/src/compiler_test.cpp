@@ -887,4 +887,128 @@ namespace base::asjit::test {
     EXPECT_GT(outcome.Translated(AngelScript::asBC_ALLOC), 0u);
   }
 
+
+  TEST(JitCompiler, MultipleEnginesShareTheCompilerAndDetachIndependently) {
+    asjit::ResetStats();
+
+    auto* first = CreateEngine(EngineConfig{.use_jit = true});
+    auto* second = CreateEngine(EngineConfig{.use_jit = true});
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    const auto first_script = support::Build(first, "asjit_multi_first", R"AS(
+      int Twice(int n) { return n * 2; }
+      void main() { show(Twice(21)); }
+    )AS");
+    const auto second_script = support::Build(second, "asjit_multi_second", R"AS(
+      int Quad(int n) { return n * 4; }
+      void main() { show(Quad(11)); }
+    )AS");
+
+    ASSERT_TRUE(first_script.built) << support::Errors();
+    ASSERT_TRUE(second_script.built) << support::Errors();
+    ASSERT_NE(first_script.entry->GetJITFunction(), nullptr);
+    ASSERT_NE(second_script.entry->GetJITFunction(), nullptr);
+    EXPECT_TRUE(asjit::IsAttached(first));
+    EXPECT_TRUE(asjit::IsAttached(second));
+
+    support::ClearOutput();
+    EXPECT_EQ(support::Execute(first_script.entry).result, AngelScript::asEXECUTION_FINISHED);
+    EXPECT_EQ(support::Output(), "42\n");
+
+    support::ClearOutput();
+    EXPECT_EQ(support::Execute(second_script.entry).result, AngelScript::asEXECUTION_FINISHED);
+    EXPECT_EQ(support::Output(), "44\n");
+
+    const auto compiled_before_detach = asjit::GetStats();
+
+    // Detaching one engine must empty only its functions and leave the other engine's compiled code
+    // alone; the single shared JitCompiler and its code pool are still in use by the second engine.
+    asjit::Detach(first);
+    EXPECT_FALSE(asjit::IsAttached(first));
+    EXPECT_TRUE(asjit::IsAttached(second));
+    EXPECT_EQ(first_script.entry->GetJITFunction(), nullptr);
+    EXPECT_NE(second_script.entry->GetJITFunction(), nullptr);
+    EXPECT_GT(asjit::GetStats().functions_cleaned, 0u);
+    EXPECT_LE(asjit::GetStats().functions_cleaned, compiled_before_detach.functions_compiled);
+
+    // The detached engine still runs, now interpreted, and says the same thing.
+    support::ClearOutput();
+    EXPECT_EQ(support::Execute(first_script.entry).result, AngelScript::asEXECUTION_FINISHED);
+    EXPECT_EQ(support::Output(), "42\n");
+
+    // The still-attached engine is unaffected and still executes its compiled entry point.
+    support::ClearOutput();
+    EXPECT_EQ(support::Execute(second_script.entry).result, AngelScript::asEXECUTION_FINISHED);
+    EXPECT_EQ(support::Output(), "44\n");
+    ASSERT_NE(second_script.entry->GetJITFunction(), nullptr);
+
+    first_script.module->Discard();
+    first->ShutDownAndRelease();
+
+    // Shutting down the second engine releases what remained in the shared pool.
+    const auto after_first_shutdown = asjit::GetStats();
+    second_script.module->Discard();
+    second->ShutDownAndRelease();
+    EXPECT_GT(asjit::GetStats().functions_cleaned, after_first_shutdown.functions_cleaned);
+  }
+
+  TEST(JitCompiler, StatsCountersAreConsistentAndResettable) {
+    asjit::ResetStats();
+    const auto zero = asjit::GetStats();
+    EXPECT_EQ(zero.functions_seen, 0u);
+    EXPECT_EQ(zero.functions_compiled, 0u);
+    EXPECT_EQ(zero.functions_declined, 0u);
+    EXPECT_EQ(zero.blocks_emitted, 0u);
+    EXPECT_EQ(zero.functions_cleaned, 0u);
+    EXPECT_EQ(zero.instructions_translated, 0u);
+    EXPECT_EQ(zero.instructions_total, 0u);
+    EXPECT_EQ(zero.code_size, 0u);
+    for (std::size_t opcode = 0; opcode < zero.opcodes_walked.size(); ++opcode) {
+      EXPECT_EQ(zero.opcodes_walked[opcode], 0u);
+      EXPECT_EQ(zero.opcodes_translated[opcode], 0u);
+      EXPECT_EQ(zero.opcodes_unimplemented[opcode], 0u);
+    }
+
+    const auto outcome = RunScript(R"AS(
+      int Sum(int n) {
+        int total = 0;
+        for (int i = 0; i < n; i++) {
+          if (i % 3 == 0) total += i * 2;
+          else total -= i;
+        }
+        return total;
+      }
+      void main() { show(Sum(40)); }
+    )AS", true);
+    ASSERT_TRUE(outcome.built) << outcome.errors;
+    EXPECT_EQ(outcome.execution_result, AngelScript::asEXECUTION_FINISHED) << outcome.exception_string;
+
+    const auto stats = asjit::GetStats();
+    EXPECT_GT(stats.functions_seen, 0u);
+    EXPECT_GT(stats.functions_compiled, 0u);
+    EXPECT_EQ(stats.functions_seen, stats.functions_compiled + stats.functions_declined);
+    EXPECT_GT(stats.blocks_emitted, 0u);
+    EXPECT_GT(stats.code_size, 0u);
+    EXPECT_GT(stats.instructions_total, 0u);
+    EXPECT_LE(stats.instructions_translated, stats.instructions_total);
+
+    std::uint64_t walked = 0;
+    std::uint64_t translated = 0;
+    for (std::size_t opcode = 0; opcode < stats.opcodes_walked.size(); ++opcode) {
+      walked += stats.opcodes_walked[opcode];
+      translated += stats.opcodes_translated[opcode];
+      EXPECT_LE(stats.opcodes_translated[opcode], stats.opcodes_walked[opcode]) << "opcode " << opcode;
+      EXPECT_LE(stats.opcodes_unimplemented[opcode], stats.opcodes_walked[opcode]) << "opcode " << opcode;
+    }
+    EXPECT_EQ(walked, stats.instructions_total);
+    EXPECT_EQ(translated, stats.instructions_translated);
+
+    asjit::ResetStats();
+    const auto after_reset = asjit::GetStats();
+    EXPECT_EQ(after_reset.functions_seen, 0u);
+    EXPECT_EQ(after_reset.instructions_total, 0u);
+    EXPECT_EQ(after_reset.code_size, 0u);
+  }
+
 } // namespace base::asjit::test

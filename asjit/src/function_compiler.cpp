@@ -180,6 +180,403 @@ namespace base::asjit {
       Flags,
     };
 
+    // Which value-register operands an instruction reads or overwrites. Anything not named as
+    // touching the register is treated as reading it, so an instruction that is added later cannot
+    // silently make the liveness analysis claim a value is dead when it is not.
+    struct ValueRegisterAccess {
+      bool reads = true;
+      bool writes = false;
+    };
+
+    [[nodiscard]] ValueRegisterAccess ValueRegisterAccessOf(AngelScript::asEBCInstr opcode) noexcept {
+      switch (opcode) {
+      case AngelScript::asBC_JitEntry:
+      case AngelScript::asBC_PopPtr:
+      case AngelScript::asBC_PshNull:
+      case AngelScript::asBC_SwapPtr:
+      case AngelScript::asBC_PshV4:
+      case AngelScript::asBC_PshV8:
+      case AngelScript::asBC_PshC4:
+      case AngelScript::asBC_TYPEID:
+      case AngelScript::asBC_PshC8:
+      case AngelScript::asBC_PshVPtr:
+      case AngelScript::asBC_PSF:
+      case AngelScript::asBC_ClrVPtr:
+      case AngelScript::asBC_PGA:
+      case AngelScript::asBC_FuncPtr:
+      case AngelScript::asBC_OBJTYPE:
+      case AngelScript::asBC_PshGPtr:
+      case AngelScript::asBC_PshG4:
+      case AngelScript::asBC_SetG4:
+      case AngelScript::asBC_CpyVtoG4:
+      case AngelScript::asBC_CpyGtoV4:
+      case AngelScript::asBC_SetV4:
+      case AngelScript::asBC_SetV1:
+      case AngelScript::asBC_SetV2:
+      case AngelScript::asBC_SetV8:
+      case AngelScript::asBC_CpyVtoV4:
+      case AngelScript::asBC_CpyVtoV8:
+      case AngelScript::asBC_NOT:
+      case AngelScript::asBC_NEGi:
+      case AngelScript::asBC_NEGf:
+      case AngelScript::asBC_NEGd:
+      case AngelScript::asBC_IncVi:
+      case AngelScript::asBC_DecVi:
+      case AngelScript::asBC_BNOT:
+      case AngelScript::asBC_BAND:
+      case AngelScript::asBC_BOR:
+      case AngelScript::asBC_BXOR:
+      case AngelScript::asBC_BSLL:
+      case AngelScript::asBC_BSRL:
+      case AngelScript::asBC_BSRA:
+      case AngelScript::asBC_ADDi:
+      case AngelScript::asBC_SUBi:
+      case AngelScript::asBC_MULi:
+      case AngelScript::asBC_DIVi:
+      case AngelScript::asBC_MODi:
+      case AngelScript::asBC_DIVi64:
+      case AngelScript::asBC_MODi64:
+      case AngelScript::asBC_DIVu:
+      case AngelScript::asBC_MODu:
+      case AngelScript::asBC_DIVu64:
+      case AngelScript::asBC_MODu64:
+      case AngelScript::asBC_ADDIi:
+      case AngelScript::asBC_SUBIi:
+      case AngelScript::asBC_MULIi:
+      case AngelScript::asBC_ADDIf:
+      case AngelScript::asBC_SUBIf:
+      case AngelScript::asBC_MULIf:
+      case AngelScript::asBC_ADDf:
+      case AngelScript::asBC_SUBf:
+      case AngelScript::asBC_MULf:
+      case AngelScript::asBC_ADDd:
+      case AngelScript::asBC_SUBd:
+      case AngelScript::asBC_MULd:
+      case AngelScript::asBC_DIVf:
+      case AngelScript::asBC_MODf:
+      case AngelScript::asBC_DIVd:
+      case AngelScript::asBC_MODd:
+      case AngelScript::asBC_POWf:
+      case AngelScript::asBC_POWd:
+      case AngelScript::asBC_POWdi:
+      case AngelScript::asBC_POWi:
+      case AngelScript::asBC_POWu:
+      case AngelScript::asBC_POWi64:
+      case AngelScript::asBC_POWu64:
+      case AngelScript::asBC_iTOf:
+      case AngelScript::asBC_fTOi:
+      case AngelScript::asBC_uTOf:
+      case AngelScript::asBC_fTOu:
+      case AngelScript::asBC_sbTOi:
+      case AngelScript::asBC_swTOi:
+      case AngelScript::asBC_ubTOi:
+      case AngelScript::asBC_uwTOi:
+      case AngelScript::asBC_iTOb:
+      case AngelScript::asBC_iTOw:
+      case AngelScript::asBC_iTOd:
+      case AngelScript::asBC_uTOd:
+      case AngelScript::asBC_fTOd:
+      case AngelScript::asBC_dTOi:
+      case AngelScript::asBC_dTOu:
+      case AngelScript::asBC_dTOf:
+      case AngelScript::asBC_ADDi64:
+      case AngelScript::asBC_SUBi64:
+      case AngelScript::asBC_MULi64:
+      case AngelScript::asBC_BAND64:
+      case AngelScript::asBC_BOR64:
+      case AngelScript::asBC_BXOR64:
+      case AngelScript::asBC_BSLL64:
+      case AngelScript::asBC_BSRL64:
+      case AngelScript::asBC_BSRA64:
+      case AngelScript::asBC_NEGi64:
+      case AngelScript::asBC_BNOT64:
+      case AngelScript::asBC_iTOi64:
+      case AngelScript::asBC_uTOi64:
+      case AngelScript::asBC_i64TOi:
+      case AngelScript::asBC_i64TOf:
+      case AngelScript::asBC_u64TOf:
+      case AngelScript::asBC_fTOi64:
+      case AngelScript::asBC_fTOu64:
+      case AngelScript::asBC_i64TOd:
+      case AngelScript::asBC_u64TOd:
+      case AngelScript::asBC_dTOi64:
+      case AngelScript::asBC_dTOu64:
+      case AngelScript::asBC_VAR:
+      case AngelScript::asBC_LOADOBJ:
+      case AngelScript::asBC_STOREOBJ:
+      case AngelScript::asBC_GETOBJ:
+      case AngelScript::asBC_GETOBJREF:
+      case AngelScript::asBC_GETREF:
+      case AngelScript::asBC_REFCPY:
+      case AngelScript::asBC_RefCpyV:
+      case AngelScript::asBC_Cast:
+      case AngelScript::asBC_FREE:
+      case AngelScript::asBC_CHKREF:
+      case AngelScript::asBC_RDSPtr:
+      case AngelScript::asBC_ADDSi:
+      case AngelScript::asBC_ChkNullV:
+      case AngelScript::asBC_ChkNullS:
+      case AngelScript::asBC_ChkRefS:
+      case AngelScript::asBC_AllocMem:
+      case AngelScript::asBC_SetListSize:
+      case AngelScript::asBC_SetListType:
+      case AngelScript::asBC_PshListElmnt:
+      case AngelScript::asBC_COPY:
+      case AngelScript::asBC_SUSPEND:
+      case AngelScript::asBC_JMP:
+        return {false, false};
+
+      case AngelScript::asBC_PopRPtr:
+      case AngelScript::asBC_LDG:
+      case AngelScript::asBC_LDV:
+      case AngelScript::asBC_LdGRdR4:
+      case AngelScript::asBC_CpyVtoR4:
+      case AngelScript::asBC_CpyVtoR8:
+      case AngelScript::asBC_CMPi:
+      case AngelScript::asBC_CMPu:
+      case AngelScript::asBC_CMPIi:
+      case AngelScript::asBC_CMPIu:
+      case AngelScript::asBC_CMPf:
+      case AngelScript::asBC_CMPd:
+      case AngelScript::asBC_CMPIf:
+      case AngelScript::asBC_CMPi64:
+      case AngelScript::asBC_CMPu64:
+      case AngelScript::asBC_CmpPtr:
+      case AngelScript::asBC_LoadThisR:
+      case AngelScript::asBC_LoadRObjR:
+      case AngelScript::asBC_LoadVObjR:
+      case AngelScript::asBC_CALL:
+      case AngelScript::asBC_CALLINTF:
+      case AngelScript::asBC_CALLSYS:
+      case AngelScript::asBC_CallPtr:
+      case AngelScript::asBC_ALLOC:
+      case AngelScript::asBC_Thiscall1:
+        return {false, true};
+
+      case AngelScript::asBC_TZ:
+      case AngelScript::asBC_TNZ:
+      case AngelScript::asBC_TS:
+      case AngelScript::asBC_TNS:
+      case AngelScript::asBC_TP:
+      case AngelScript::asBC_TNP:
+      case AngelScript::asBC_ClrHi:
+      case AngelScript::asBC_CpyRtoV4:
+      case AngelScript::asBC_CpyRtoV8:
+      case AngelScript::asBC_PshRPtr:
+      case AngelScript::asBC_INCi:
+      case AngelScript::asBC_DECi:
+      case AngelScript::asBC_INCi8:
+      case AngelScript::asBC_DECi8:
+      case AngelScript::asBC_INCi16:
+      case AngelScript::asBC_DECi16:
+      case AngelScript::asBC_INCi64:
+      case AngelScript::asBC_DECi64:
+      case AngelScript::asBC_INCf:
+      case AngelScript::asBC_DECf:
+      case AngelScript::asBC_INCd:
+      case AngelScript::asBC_DECd:
+      case AngelScript::asBC_WRTV1:
+      case AngelScript::asBC_WRTV2:
+      case AngelScript::asBC_WRTV4:
+      case AngelScript::asBC_WRTV8:
+      case AngelScript::asBC_RDR1:
+      case AngelScript::asBC_RDR2:
+      case AngelScript::asBC_RDR4:
+      case AngelScript::asBC_RDR8:
+      case AngelScript::asBC_RET:
+        return {true, true};
+
+      default:
+        return {true, false};
+      }
+    }
+
+    struct LivenessResult {
+      bool ok = false;
+      std::map<std::uint32_t, bool> live_in;
+    };
+
+    // Backward liveness for the value register alone, enough to tell whether a comparison's result
+    // survives the conditional branch that consumes it.
+    [[nodiscard]] LivenessResult AnalyzeValueRegisterLiveness(const ByteCode* blob, std::uint32_t length) {
+      LivenessResult result;
+
+      struct Node {
+        std::uint32_t offset;
+        std::uint32_t size;
+        AngelScript::asEBCInstr opcode;
+      };
+
+      std::vector<Node> nodes;
+      std::map<std::uint32_t, std::size_t> index;
+      for (std::uint32_t pc = 0; pc < length;) {
+        const Instruction ins(blob + pc);
+        const auto size = ins.size();
+        if (size == 0 || pc + size > length)
+          return result;
+        if (ins.opcode() == AngelScript::asBC_JMPP)
+          return result;
+        index.emplace(pc, nodes.size());
+        nodes.push_back({pc, static_cast<std::uint32_t>(size), ins.opcode()});
+        pc += static_cast<std::uint32_t>(size);
+      }
+      if (nodes.empty()) {
+        result.ok = true;
+        return result;
+      }
+
+      std::vector<std::vector<std::size_t>> successors(nodes.size());
+      const auto add_successor = [&](std::size_t from, std::int64_t target) {
+        if (target < 0 || target >= static_cast<std::int64_t>(length))
+          return;
+        const auto it = index.find(static_cast<std::uint32_t>(target));
+        if (it != index.end())
+          successors[from].push_back(it->second);
+      };
+
+      for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const auto& node = nodes[i];
+        const Instruction ins(blob + node.offset);
+        const std::int64_t next = static_cast<std::int64_t>(node.offset) + node.size;
+        if (node.opcode == AngelScript::asBC_RET)
+          continue;
+        if (node.opcode == AngelScript::asBC_JMP) {
+          add_successor(i, next + ins.displacement());
+          continue;
+        }
+        if (IsConditionalBranch(node.opcode)) {
+          add_successor(i, next + ins.displacement());
+          add_successor(i, next);
+          continue;
+        }
+        if (i + 1 < nodes.size())
+          successors[i].push_back(i + 1);
+      }
+
+      std::vector<bool> live(nodes.size(), false);
+      bool changed = true;
+      while (changed) {
+        changed = false;
+        for (std::size_t i = nodes.size(); i-- > 0;) {
+          bool out = false;
+          for (const auto successor : successors[i])
+            out = out || live[successor];
+
+          const auto access = ValueRegisterAccessOf(nodes[i].opcode);
+          const bool in = access.reads || (!access.writes && out);
+          if (in != live[i]) {
+            live[i] = in;
+            changed = true;
+          }
+        }
+      }
+
+      for (std::size_t i = 0; i < nodes.size(); ++i)
+        result.live_in.emplace(nodes[i].offset, live[i]);
+      result.ok = true;
+      return result;
+    }
+
+    [[nodiscard]] bool ValueRegisterLiveAt(const LivenessResult& liveness, std::int64_t offset, std::uint32_t length) {
+      if (!liveness.ok)
+        return true;
+      if (offset < 0 || offset >= static_cast<std::int64_t>(length))
+        return false;
+      const auto it = liveness.live_in.find(static_cast<std::uint32_t>(offset));
+      return it == liveness.live_in.end() || it->second;
+    }
+
+    [[nodiscard]] bool IsFusibleCompare(AngelScript::asEBCInstr opcode) noexcept {
+      switch (opcode) {
+      case AngelScript::asBC_CMPi:
+      case AngelScript::asBC_CMPu:
+      case AngelScript::asBC_CMPIi:
+      case AngelScript::asBC_CMPIu:
+      case AngelScript::asBC_CMPi64:
+      case AngelScript::asBC_CMPu64:
+      case AngelScript::asBC_CmpPtr:
+        return true;
+      default:
+        return false;
+      }
+    }
+
+    [[nodiscard]] bool IsUnsignedCompare(AngelScript::asEBCInstr opcode) noexcept {
+      return opcode == AngelScript::asBC_CMPu || opcode == AngelScript::asBC_CMPIu ||
+             opcode == AngelScript::asBC_CMPu64 || opcode == AngelScript::asBC_CmpPtr;
+    }
+
+    // Emits the comparison's flags without materialising -1/0/1 into the value register. Only used
+    // when the following branch is the comparison's only consumer.
+    void EmitDirectCompare(asmjit::x86::Assembler& a, const asmjit::x86::Gp& fp,
+                           const Instruction& ins) noexcept {
+      const auto var32 = [&](std::int32_t var) {
+        return asmjit::x86::dword_ptr(fp, -var * static_cast<std::int32_t>(kDwordSize));
+      };
+      const auto var64 = [&](std::int32_t var) {
+        return asmjit::x86::qword_ptr(fp, -var * static_cast<std::int32_t>(kDwordSize));
+      };
+
+      switch (ins.opcode()) {
+      case AngelScript::asBC_CMPi:
+      case AngelScript::asBC_CMPu:
+        a.mov(asmjit::x86::eax, var32(ins.var0()));
+        a.cmp(asmjit::x86::eax, var32(ins.var1()));
+        return;
+      case AngelScript::asBC_CMPIi:
+        a.cmp(var32(ins.var0()), ins.integer());
+        return;
+      case AngelScript::asBC_CMPIu:
+        a.mov(asmjit::x86::eax, var32(ins.var0()));
+        a.cmp(asmjit::x86::eax, asmjit::Imm(ins.dword()));
+        return;
+      case AngelScript::asBC_CMPi64:
+      case AngelScript::asBC_CMPu64:
+      case AngelScript::asBC_CmpPtr:
+        a.mov(asmjit::x86::rax, var64(ins.var0()));
+        a.cmp(asmjit::x86::rax, var64(ins.var1()));
+        return;
+      default:
+        return;
+      }
+    }
+
+    void EmitDirectRelation(asmjit::x86::Assembler& a, BranchRelation relation, bool is_unsigned,
+                            const asmjit::Label& taken) noexcept {
+      switch (relation) {
+      case BranchRelation::Equal:
+        a.je(taken);
+        return;
+      case BranchRelation::NotEqual:
+        a.jne(taken);
+        return;
+      case BranchRelation::Negative:
+        if (is_unsigned)
+          a.jb(taken);
+        else
+          a.jl(taken);
+        return;
+      case BranchRelation::NotNegative:
+        if (is_unsigned)
+          a.jae(taken);
+        else
+          a.jge(taken);
+        return;
+      case BranchRelation::Positive:
+        if (is_unsigned)
+          a.ja(taken);
+        else
+          a.jg(taken);
+        return;
+      case BranchRelation::NotPositive:
+        if (is_unsigned)
+          a.jbe(taken);
+        else
+          a.jle(taken);
+        return;
+      }
+    }
+
     // The condition each conditional branch actually tests, then the branch itself.
     void EmitBranch(asmjit::x86::Assembler& a, const Emitter::Abi& abi, AngelScript::asEBCInstr opcode, BranchSource source, const asmjit::Label& taken) {
       if (source == BranchSource::ValueRegister) {
@@ -238,6 +635,10 @@ namespace base::asjit {
     using BlockMap = std::map<std::uint32_t, Block>;
     BlockMap blocks;
 
+    // Backward branch targets are loop headers; aligning them keeps the hot body from straddling
+    // fetch boundaries after unrelated code-size changes shift it.
+    std::map<std::uint32_t, bool> loop_headers;
+
     bool needs_string_registers = false;
 
     const auto declare_block = [&blocks, length](std::int64_t offset, std::uint32_t jit_entry) {
@@ -283,7 +684,10 @@ namespace base::asjit {
       } else if (ins.opcode() == AngelScript::asBC_JMP || IsConditionalBranch(ins.opcode())) {
         // The displacement is relative to the end of the instruction, which is the same rule the
         // interpreter applies when it adds the instruction's own size back on.
-        declare_block(next + ins.displacement(), kNoJitEntry);
+        const auto branch_target = next + ins.displacement();
+        declare_block(branch_target, kNoJitEntry);
+        if (ins.displacement() < 0 && branch_target >= 0 && branch_target < static_cast<std::int64_t>(length))
+          loop_headers[static_cast<std::uint32_t>(branch_target)] = true;
         if (ins.opcode() != AngelScript::asBC_JMP)
           declare_block(next, kNoJitEntry);
       }
@@ -293,6 +697,8 @@ namespace base::asjit {
 
     if (blocks.empty())
       return result;
+
+    const auto value_register_liveness = AnalyzeValueRegisterLiveness(blob, length);
 
     // ------------------------------------------------------------------------
     // Pass two - emit
@@ -436,6 +842,25 @@ namespace base::asjit {
       a.jmp(it->second.label);
     };
 
+    // The shared shape of a conditional transfer: branch to the target block if it has one, or to a
+    // local label around the not-taken transfer when the target is an exit.
+    const auto emit_conditional_transfer = [&](std::int64_t target_dwords, std::int64_t not_taken,
+                                              const auto& emit_condition) {
+      const auto target_block =
+          target_dwords >= 0 ? blocks.find(static_cast<std::uint32_t>(target_dwords)) : blocks.end();
+
+      if (target_block != blocks.end()) {
+        emit_condition(target_block->second.label);
+        emit_transfer(not_taken, true);
+      } else {
+        asmjit::Label taken = a.new_label();
+        emit_condition(taken);
+        emit_transfer(not_taken, false);
+        a.bind(taken);
+        emit_transfer(target_dwords, true);
+      }
+    };
+
     // Publishes the fields of the register block that anything reached from inside a block reads:
     // where execution is, and where the stack is. Compiled code keeps the stack pointer in a register,
     // so engine code entered mid-block would otherwise find the value it was left with however many
@@ -533,6 +958,8 @@ namespace base::asjit {
     std::vector<std::pair<asmjit::Label, std::uint32_t>> fault_stubs;
 
     for (auto& [offset, block] : blocks) {
+      if (loop_headers.find(offset) != loop_headers.end())
+        a.align(asmjit::AlignMode::kCode, 16);
       a.bind(block.label);
 
       // The block whose code will follow this one's, which is the next in bytecode order - see
@@ -994,7 +1421,7 @@ namespace base::asjit {
 
           publish_registers(pc);
 
-          a.mov(asmjit::x86::rcx, reg::kRegs);
+          a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
           a.mov(asmjit::x86::rdx, asmjit::x86::r10);
           a.mov(asmjit::x86::r8, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
           call_native(reinterpret_cast<std::uintptr_t>(&runtime::ReleaseObject));
@@ -1044,7 +1471,7 @@ namespace base::asjit {
             // destination is the helper's last act and is not repeated here - it has to follow both
             // reference count updates, which is the one ordering detail that is not obvious from the
             // bytecode and is why the two are not separate helpers.
-            a.mov(asmjit::x86::rcx, reg::kRegs);
+            a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
             a.mov(asmjit::x86::rdx, asmjit::x86::r10);
             a.mov(asmjit::x86::r8, asmjit::x86::r11);
             a.mov(asmjit::x86::r9, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
@@ -1204,43 +1631,41 @@ namespace base::asjit {
           // that is taken, which is the path a loop takes on every iteration.
           const auto source = previous_left_value_flags ? BranchSource::Flags : BranchSource::ValueRegister;
           const auto target_dwords = next + ins.displacement();
-          const auto target_block =
-              target_dwords >= 0 ? blocks.find(static_cast<std::uint32_t>(target_dwords)) : blocks.end();
-
-          if (target_block != blocks.end()) {
-            // The branch names the target block outright, and the not-taken half is the last thing in
-            // this block - so a not-taken successor that is the block emitted next falls through to it
-            // instead of jumping, and a taken one reaches its block in a single branch.
-            //
-            // Both of those are what a loop back edge is: the block it transfers to is the loop head,
-            // which is behind this one and so can never be what follows it, and the block that does
-            // follow it is the loop's exit path or its next section. Getting this wrong is not a
-            // matter of a few bytes. The shape this replaces branched to a local label bound
-            // immediately after the not-taken transfer, and the taken half of that label was a `jmp`
-            // to the block - so continuing a loop cost two taken branches per iteration, and the
-            // second one was pure indirection.
-            EmitBranch(a, abi, ins.opcode(), source, target_block->second.label);
-            emit_transfer(next, true);
-          } else {
-            // The taken half is not a block, so it is an exit and has to be emitted somewhere. It
-            // cannot be emitted in place - the test would have to branch over it on the path that does
-            // not take it - so the test branches to a local label with the not-taken transfer before
-            // it, and the exit sits after that, reachable only by the branch.
-            //
-            // The not-taken transfer is therefore never the end of the block: the exit is emitted
-            // between it and whatever comes next, so dropping this jump would run the exit's code on
-            // the fall-through.
-            asmjit::Label taken = a.new_label();
-            EmitBranch(a, abi, ins.opcode(), source, taken);
-            emit_transfer(next, false);
-            a.bind(taken);
-            emit_transfer(target_dwords, true);
-          }
+          emit_conditional_transfer(target_dwords, next, [&](const asmjit::Label& destination) {
+            EmitBranch(a, abi, ins.opcode(), source, destination);
+          });
 
           block.emitted = true;
           count_translated(ins.opcode());
           terminated = true;
           break;
+        }
+
+        // A comparison immediately followed by the conditional branch that tests it needs neither the
+        // -1/0/1 materialisation nor the value-register store when nothing past the branch reads it.
+        if (IsFusibleCompare(ins.opcode()) && next < length &&
+            blocks.find(static_cast<std::uint32_t>(next)) == blocks.end()) {
+          const Instruction branch(blob + next);
+          const auto branch_size = branch.size();
+          if (IsConditionalBranch(branch.opcode()) && branch_size != 0 && next + branch_size <= length) {
+            const std::int64_t after_branch = next + branch_size;
+            const std::int64_t target_dwords = after_branch + branch.displacement();
+            if (!ValueRegisterLiveAt(value_register_liveness, target_dwords, length) &&
+                !ValueRegisterLiveAt(value_register_liveness, after_branch, length)) {
+              EmitDirectCompare(a, abi.fp, ins);
+              const auto relation = RelationTestedBy(branch.opcode());
+              const bool unsigned_compare = IsUnsignedCompare(ins.opcode());
+              emit_conditional_transfer(target_dwords, after_branch, [&](const asmjit::Label& destination) {
+                EmitDirectRelation(a, relation, unsigned_compare, destination);
+              });
+
+              block.emitted = true;
+              count_translated(ins.opcode());
+              count_translated(branch.opcode());
+              terminated = true;
+              break;
+            }
+          }
         }
 
         asmjit::Label fault;

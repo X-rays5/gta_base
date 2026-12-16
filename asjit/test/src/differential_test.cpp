@@ -2995,4 +2995,290 @@ namespace base::asjit::test {
     ExpectJitMatchesInterpreter(Source(source), "a variadic generic native called from a compiled loop");
   }
 
+
+  TEST(Differential, InPlaceArithmeticMatchesTheInterpreter) {
+    // Exercises the emitted forms where the bytecode destination aliases one of its sources: a
+    // translation that reads the source after storing to the destination, or that drops a second
+    // operand's load, is caught by the values here rather than only by timing.
+    ExpectJitMatchesInterpreter(Source(R"AS(
+      void main() {
+        int a = 1234567;
+        int b = -98765;
+        a += b; show(a);
+        a -= b; show(a);
+        a *= 3; show(a);
+        a ^= b; show(a);
+        a &= 0xFF00FF; show(a);
+        a |= 17; show(a);
+        int s = 12345;
+        int k = 5;
+        s <<= k; show(s);
+        s >>= k; show(s);
+        s = 0x40000000;
+        s >>= 7; show(s);
+        int c = -42;
+        c += 7; show(c);
+        c -= 100; show(c);
+        c *= 9; show(c);
+        show(-c);
+        show(~c);
+
+        uint u = 0x80000001;
+        uint v = 17;
+        u += v; show(u);
+        u -= v; show(u);
+        u *= 3; show(u);
+        u ^= v; show(u);
+        u &= 0xF0F0F0F0; show(u);
+        u |= 3; show(u);
+        uint us = 0x80000000;
+        us <<= 3; show(us);
+        us >>= 5; show(us);
+
+        int64 l = 5000000000;
+        int64 m = 1234567;
+        l += m; show(l);
+        l -= m; show(l);
+        l *= 3; show(l);
+        l ^= m; show(l);
+        l &= 0x0000FFFF0000FFFF; show(l);
+        l |= 0x1234; show(l);
+        int64 ls = 1;
+        ls <<= 40; show(ls);
+        ls >>= 7; show(ls);
+        show(-l);
+        show(~l);
+
+        uint64 q = 18000000000;
+        uint64 r = 33;
+        q += r; show(q);
+        q -= r; show(q);
+        q *= 5; show(q);
+        q ^= r; show(q);
+        q &= 0xFFFFFFFF0000FFFF; show(q);
+        q |= 1; show(q);
+        q <<= 9; show(q);
+        q >>= 11; show(q);
+
+        int self = 77;
+        self = self;
+        show(self);
+
+        float f = 1.5f;
+        show(f);
+        show(-f);
+        f = -f;
+        show(f);
+        double d = -0.25;
+        show(-d);
+        d = -d;
+        show(d);
+
+        int8 sb = int8(-7);
+        int16 sw = int16(30000);
+        sb = sb + int8(2); show(int(sb));
+        sw = sw - int16(1); show(int(sw));
+      }
+    )AS"), "in-place arithmetic and negation");
+  }
+
+  TEST(Differential, ComparisonBranchesAgreeForEveryRelation) {
+    // Every conditional branch relation against signed, unsigned, immediate and 64-bit comparisons,
+    // including a comparison stored into a bool whose value is read later - the case that stops a
+    // branch from treating the comparison result as dead.
+    ExpectJitMatchesInterpreter(Source(R"AS(
+      int SignedClassify(int a, int b) {
+        int score = 0;
+        if (a < b) score |= 1;
+        if (a <= b) score |= 2;
+        if (a > b) score |= 4;
+        if (a >= b) score |= 8;
+        if (a == b) score |= 16;
+        if (a != b) score |= 32;
+        if (a < 5) score |= 64;
+        if (a >= -5) score |= 128;
+        return score;
+      }
+
+      int UnsignedClassify(uint a, uint b) {
+        int score = 0;
+        if (a < b) score |= 1;
+        if (a <= b) score |= 2;
+        if (a > b) score |= 4;
+        if (a >= b) score |= 8;
+        if (a == b) score |= 16;
+        if (a != b) score |= 32;
+        if (a < 5) score |= 64;
+        return score;
+      }
+
+      int WideClassify(int64 a, int64 b) {
+        int score = 0;
+        if (a < b) score |= 1;
+        if (a <= b) score |= 2;
+        if (a > b) score |= 4;
+        if (a >= b) score |= 8;
+        if (a == b) score |= 16;
+        if (a != b) score |= 32;
+        return score;
+      }
+
+      int WideUnsignedClassify(uint64 a, uint64 b) {
+        int score = 0;
+        if (a < b) score |= 1;
+        if (a <= b) score |= 2;
+        if (a > b) score |= 4;
+        if (a >= b) score |= 8;
+        if (a == b) score |= 16;
+        if (a != b) score |= 32;
+        return score;
+      }
+
+      int Loop(int n) {
+        int total = 0;
+        for (int i = 0; i < n; i++) {
+          if (i < n - 1) total += 1;
+          if (i <= 2) total += 2;
+          if (i > 1) total += 4;
+          if (i >= 3) total += 8;
+          if (i == 4) total += 16;
+          if (i != 5) total += 32;
+        }
+        return total;
+      }
+
+      void main() {
+        array<int> values = {-10, -5, 0, 5, 10};
+        for (uint i = 0; i < values.length(); i++) {
+          for (uint j = 0; j < values.length(); j++) {
+            show(SignedClassify(values[i], values[j]));
+            show(UnsignedClassify(values[i], values[j]));
+            show(WideClassify(int64(values[i]) * 5000000000, int64(values[j]) * 5000000000));
+            show(WideUnsignedClassify(uint64(values[i]) * 9007199254740992, uint64(values[j]) * 9007199254740992));
+          }
+        }
+        show(Loop(8));
+
+        // A stored comparison followed by a branch on the stored value, and the same comparison read
+        // again after the branch.
+        int a = 3;
+        int b = 7;
+        bool keep = a < b;
+        int total = 0;
+        if (keep) {
+          total += 100;
+        } else {
+          total += 200;
+        }
+        bool other = !keep;
+        if (other) {
+          total += 1000;
+        }
+        show(total);
+        show(a < b);
+      }
+    )AS"), "comparison branches across signedness and width");
+  }
+
+  TEST(Differential, FloatAndDoubleNaNBranchesAndNegation) {
+    // NaN must take the same branch as the interpreter for every relation, and sign-bit negation must
+    // preserve signed zero. Both float and double are covered.
+    ExpectJitMatchesInterpreter(Source(R"AS(
+      float gHugeF = 1.0e40f;
+      double gHugeD = 1.0e400;
+
+      int ClassifyF(float a, float b) {
+        int score = 0;
+        if (a < b) score |= 1;
+        if (a <= b) score |= 2;
+        if (a > b) score |= 4;
+        if (a >= b) score |= 8;
+        if (a == b) score |= 16;
+        if (a != b) score |= 32;
+        return score;
+      }
+
+      int ClassifyD(double a, double b) {
+        int score = 0;
+        if (a < b) score |= 1;
+        if (a <= b) score |= 2;
+        if (a > b) score |= 4;
+        if (a >= b) score |= 8;
+        if (a == b) score |= 16;
+        if (a != b) score |= 32;
+        return score;
+      }
+
+      void main() {
+        float infF = gHugeF * gHugeF;
+        float nanF = infF - infF;
+        double infD = gHugeD * gHugeD;
+        double nanD = infD - infD;
+
+        array<float> fs = {-infF, -1.0f, 0.0f, 1.0f, infF, nanF};
+        for (uint i = 0; i < fs.length(); i++) {
+          for (uint j = 0; j < fs.length(); j++) {
+            show(ClassifyF(fs[i], fs[j]));
+          }
+        }
+
+        array<double> ds = {-infD, -1.0, 0.0, 1.0, infD, nanD};
+        for (uint i = 0; i < ds.length(); i++) {
+          for (uint j = 0; j < ds.length(); j++) {
+            show(ClassifyD(ds[i], ds[j]));
+          }
+        }
+
+        float zeroF = 0.0f;
+        double zeroD = 0.0;
+        show(-zeroF);
+        show(-zeroD);
+        show(-(-zeroF));
+        show(-(-zeroD));
+        show(nanF);
+        show(-nanF);
+        show(double(nanF));
+        show(nanD);
+      }
+    )AS"), "NaN branches and signed-zero negation");
+  }
+
+  TEST(Differential, LargeFrameAndLongCallChainAgree) {
+    // A frame big enough that local offsets are well past a byte, plus a deeper call chain than the
+    // other tests use. Both are about the frame arithmetic every translated instruction relies on.
+    std::string locals;
+    std::string sum;
+    for (int i = 0; i < 96; ++i) {
+      locals += "        int v" + std::to_string(i) + " = " + std::to_string((i * 37) % 101 - 50) + ";\n";
+      sum += "        total += v" + std::to_string(i) + ";\n";
+    }
+
+    std::string source = R"AS(
+      int Chain(int depth, int a, int b, int c, int d) {
+        int m0 = a * 3 + b;
+        int m1 = c - d * 5;
+        int m2 = (m0 ^ m1) + depth;
+        if (depth <= 0) {
+          return m0 + m1 + m2;
+        }
+        return m2 + Chain(depth - 1, b, c, d, m0 & 1023);
+      }
+
+      int BigFrame(int seed) {
+        int total = seed;
+)AS" + locals + sum + R"AS(
+        return total;
+      }
+
+      void main() {
+        for (int i = 0; i < 6; i++) {
+          show(Chain(5, i, i * 2, i * 3, i * 4));
+          show(BigFrame(i));
+        }
+      }
+    )AS";
+
+    ExpectJitMatchesInterpreter(source, "large frame and long call chain");
+  }
+
 } // namespace base::asjit::test

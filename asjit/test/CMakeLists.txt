@@ -11,6 +11,7 @@ add_executable(${PROJECT_NAME}
         src/differential_test.cpp
         src/compiler_test.cpp
         src/emitter_test.cpp
+        src/fuzz_test.cpp
 )
 
 # AngelScript and AsmJit arrive through base::asjit, so nothing is vendored here. The add-on headers
@@ -21,7 +22,7 @@ include(../../vendor/gtest.cmake)
 # base::asjit_support, not base::asjit: the engine harness is shared with the benchmark so that the
 # two cannot disagree about what a correctly configured engine is. It brings asjit, AngelScript and
 # the add-on headers with it.
-target_link_libraries(${PROJECT_NAME} PRIVATE base::asjit_support)
+target_link_libraries(${PROJECT_NAME} PRIVATE base::asjit_support base::asjit_fuzzer)
 
 # AsmJit as well, which the library deliberately keeps to itself: `emitter.hpp` is what the emitter
 # tests include, so they assemble instructions directly, and an assembler needs the headers of the

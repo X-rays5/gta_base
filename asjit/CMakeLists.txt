@@ -63,5 +63,6 @@ target_include_directories(${PROJECT_NAME}
 # the only way to check the pinned AsmJit rather than this component - `ctest -L asmjit` after such a
 # configure.
 add_subdirectory(support)
+add_subdirectory(fuzz)
 add_subdirectory(test)
 add_subdirectory(bench)

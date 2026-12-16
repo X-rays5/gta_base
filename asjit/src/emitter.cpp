@@ -488,13 +488,17 @@ namespace base::asjit {
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyVtoV4:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() != ins.var1()) {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyVtoV8:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.mov(Var64(ins.var0()), kScratch64);
+      if (ins.var0() != ins.var1()) {
+        a_.mov(kScratch64, Var64(ins.var1()));
+        a_.mov(Var64(ins.var0()), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyVtoR4:
@@ -586,24 +590,17 @@ namespace base::asjit {
       // Negate, increment, decrement
       // ----------------------------------------------------------------------
     case AngelScript::asBC_NEGi:
-      a_.mov(kScratch32, Var32(ins.var0()));
-      a_.neg(kScratch32);
-      a_.mov(Var32(ins.var0()), kScratch32);
+      a_.neg(Var32(ins.var0()));
       return Outcome::Translated;
 
     case AngelScript::asBC_NEGf:
       // A float negation is a flip of the sign bit, which is exact for zero and for NaN - where an
       // arithmetic negation could quiet a signalling NaN or lose the sign of a zero.
-      a_.mov(kScratch32, Var32(ins.var0()));
-      a_.xor_(kScratch32, static_cast<std::uint32_t>(0x80000000u));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      a_.btc(Var32(ins.var0()), 31);
       return Outcome::Translated;
 
     case AngelScript::asBC_NEGd:
-      a_.mov(kScratch64, Var64(ins.var0()));
-      a_.mov(kScratch2_64, static_cast<std::uint64_t>(0x8000000000000000ull));
-      a_.xor_(kScratch64, kScratch2_64);
-      a_.mov(Var64(ins.var0()), kScratch64);
+      a_.btc(Var64(ins.var0()), 63);
       return Outcome::Translated;
 
     case AngelScript::asBC_IncVi:
@@ -622,58 +619,98 @@ namespace base::asjit {
       // Bitwise
       // ----------------------------------------------------------------------
     case AngelScript::asBC_BAND:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.and_(kScratch32, Var32(ins.var2()));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch32, Var32(ins.var2()));
+        a_.and_(Var32(ins.var0()), kScratch32);
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.and_(kScratch32, Var32(ins.var2()));
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BOR:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.or_(kScratch32, Var32(ins.var2()));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch32, Var32(ins.var2()));
+        a_.or_(Var32(ins.var0()), kScratch32);
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.or_(kScratch32, Var32(ins.var2()));
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BXOR:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.xor_(kScratch32, Var32(ins.var2()));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch32, Var32(ins.var2()));
+        a_.xor_(Var32(ins.var0()), kScratch32);
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.xor_(kScratch32, Var32(ins.var2()));
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BSLL:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.mov(kScratch2_32, Var32(ins.var2()));
-      a_.shl(kScratch32, asmjit::x86::cl);
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch2_32, Var32(ins.var2()));
+        a_.shl(Var32(ins.var0()), asmjit::x86::cl);
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.mov(kScratch2_32, Var32(ins.var2()));
+        a_.shl(kScratch32, asmjit::x86::cl);
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BSRL:
       // The operand is an unsigned `asDWORD` in the interpreter, so this is a logical shift.
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.mov(kScratch2_32, Var32(ins.var2()));
-      a_.shr(kScratch32, asmjit::x86::cl);
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch2_32, Var32(ins.var2()));
+        a_.shr(Var32(ins.var0()), asmjit::x86::cl);
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.mov(kScratch2_32, Var32(ins.var2()));
+        a_.shr(kScratch32, asmjit::x86::cl);
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BSRA:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.mov(kScratch2_32, Var32(ins.var2()));
-      a_.sar(kScratch32, asmjit::x86::cl);
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch2_32, Var32(ins.var2()));
+        a_.sar(Var32(ins.var0()), asmjit::x86::cl);
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.mov(kScratch2_32, Var32(ins.var2()));
+        a_.sar(kScratch32, asmjit::x86::cl);
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
       // Integer arithmetic
       // ----------------------------------------------------------------------
     case AngelScript::asBC_ADDi:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.add(kScratch32, Var32(ins.var2()));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch32, Var32(ins.var2()));
+        a_.add(Var32(ins.var0()), kScratch32);
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.add(kScratch32, Var32(ins.var2()));
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_SUBi:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.sub(kScratch32, Var32(ins.var2()));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch32, Var32(ins.var2()));
+        a_.sub(Var32(ins.var0()), kScratch32);
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.sub(kScratch32, Var32(ins.var2()));
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_MULi:
@@ -772,21 +809,34 @@ namespace base::asjit {
     }
 
     case AngelScript::asBC_ADDIi:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.add(kScratch32, ins.integerAfterWords());
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.add(Var32(ins.var0()), ins.integerAfterWords());
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.add(kScratch32, ins.integerAfterWords());
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_SUBIi:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.sub(kScratch32, ins.integerAfterWords());
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.sub(Var32(ins.var0()), ins.integerAfterWords());
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.sub(kScratch32, ins.integerAfterWords());
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_MULIi:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.imul(kScratch32, ins.integerAfterWords());
-      a_.mov(Var32(ins.var0()), kScratch32);
+      if (ins.var0() == ins.var1()) {
+        a_.imul(kScratch32, Var32(ins.var0()), ins.integerAfterWords());
+        a_.mov(Var32(ins.var0()), kScratch32);
+      } else {
+        a_.mov(kScratch32, Var32(ins.var1()));
+        a_.imul(kScratch32, ins.integerAfterWords());
+        a_.mov(Var32(ins.var0()), kScratch32);
+      }
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
@@ -1197,15 +1247,25 @@ namespace base::asjit {
       // as its 32-bit counterpart. They are worth having because a script that uses `int64` at all
       // tends to use it in a loop, where a single untranslated instruction costs the whole block.
     case AngelScript::asBC_ADDi64:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.add(kScratch64, Var64(ins.var2()));
-      a_.mov(Var64(ins.var0()), kScratch64);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch64, Var64(ins.var2()));
+        a_.add(Var64(ins.var0()), kScratch64);
+      } else {
+        a_.mov(kScratch64, Var64(ins.var1()));
+        a_.add(kScratch64, Var64(ins.var2()));
+        a_.mov(Var64(ins.var0()), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_SUBi64:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.sub(kScratch64, Var64(ins.var2()));
-      a_.mov(Var64(ins.var0()), kScratch64);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch64, Var64(ins.var2()));
+        a_.sub(Var64(ins.var0()), kScratch64);
+      } else {
+        a_.mov(kScratch64, Var64(ins.var1()));
+        a_.sub(kScratch64, Var64(ins.var2()));
+        a_.mov(Var64(ins.var0()), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_MULi64:
@@ -1215,42 +1275,72 @@ namespace base::asjit {
       return Outcome::Translated;
 
     case AngelScript::asBC_BAND64:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.and_(kScratch64, Var64(ins.var2()));
-      a_.mov(Var64(ins.var0()), kScratch64);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch64, Var64(ins.var2()));
+        a_.and_(Var64(ins.var0()), kScratch64);
+      } else {
+        a_.mov(kScratch64, Var64(ins.var1()));
+        a_.and_(kScratch64, Var64(ins.var2()));
+        a_.mov(Var64(ins.var0()), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BOR64:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.or_(kScratch64, Var64(ins.var2()));
-      a_.mov(Var64(ins.var0()), kScratch64);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch64, Var64(ins.var2()));
+        a_.or_(Var64(ins.var0()), kScratch64);
+      } else {
+        a_.mov(kScratch64, Var64(ins.var1()));
+        a_.or_(kScratch64, Var64(ins.var2()));
+        a_.mov(Var64(ins.var0()), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BXOR64:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.xor_(kScratch64, Var64(ins.var2()));
-      a_.mov(Var64(ins.var0()), kScratch64);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch64, Var64(ins.var2()));
+        a_.xor_(Var64(ins.var0()), kScratch64);
+      } else {
+        a_.mov(kScratch64, Var64(ins.var1()));
+        a_.xor_(kScratch64, Var64(ins.var2()));
+        a_.mov(Var64(ins.var0()), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BSLL64:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.mov(kScratch2_64, Var64(ins.var2()));
-      a_.shl(kScratch64, asmjit::x86::cl);
-      a_.mov(Var64(ins.var0()), kScratch64);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch2_64, Var64(ins.var2()));
+        a_.shl(Var64(ins.var0()), asmjit::x86::cl);
+      } else {
+        a_.mov(kScratch64, Var64(ins.var1()));
+        a_.mov(kScratch2_64, Var64(ins.var2()));
+        a_.shl(kScratch64, asmjit::x86::cl);
+        a_.mov(Var64(ins.var0()), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BSRL64:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.mov(kScratch2_64, Var64(ins.var2()));
-      a_.shr(kScratch64, asmjit::x86::cl);
-      a_.mov(Var64(ins.var0()), kScratch64);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch2_64, Var64(ins.var2()));
+        a_.shr(Var64(ins.var0()), asmjit::x86::cl);
+      } else {
+        a_.mov(kScratch64, Var64(ins.var1()));
+        a_.mov(kScratch2_64, Var64(ins.var2()));
+        a_.shr(kScratch64, asmjit::x86::cl);
+        a_.mov(Var64(ins.var0()), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_BSRA64:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.mov(kScratch2_64, Var64(ins.var2()));
-      a_.sar(kScratch64, asmjit::x86::cl);
-      a_.mov(Var64(ins.var0()), kScratch64);
+      if (ins.var0() == ins.var1()) {
+        a_.mov(kScratch2_64, Var64(ins.var2()));
+        a_.sar(Var64(ins.var0()), asmjit::x86::cl);
+      } else {
+        a_.mov(kScratch64, Var64(ins.var1()));
+        a_.mov(kScratch2_64, Var64(ins.var2()));
+        a_.sar(kScratch64, asmjit::x86::cl);
+        a_.mov(Var64(ins.var0()), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_NEGi64:

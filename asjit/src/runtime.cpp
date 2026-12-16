@@ -140,8 +140,9 @@ namespace base::asjit::runtime {
     regs->stackPointer += AngelScript::CallSystemFunction(function_id, context);
   }
 
-  void ReleaseObject(AngelScript::asSVMRegisters* regs, void* object, const void* type) noexcept {
-    regs->ctx->GetEngine()->ReleaseScriptObject(object, static_cast<const AngelScript::asITypeInfo*>(type));
+  void ReleaseObject(void* engine, void* object, const void* type) noexcept {
+    static_cast<AngelScript::asIScriptEngine*>(engine)->ReleaseScriptObject(
+        object, static_cast<const AngelScript::asITypeInfo*>(type));
   }
 
   bool ReturnFromScriptFunction(AngelScript::asSVMRegisters* regs, std::int32_t stack_words) noexcept {
@@ -222,8 +223,8 @@ namespace base::asjit::runtime {
     context->CallInterfaceMethod(function);
   }
 
-  void AssignHandle(AngelScript::asSVMRegisters* regs, void** destination, void* source, const void* type) noexcept {
-    auto* engine = regs->ctx->GetEngine();
+  void AssignHandle(void* raw_engine, void** destination, void* source, const void* type) noexcept {
+    auto* engine = static_cast<AngelScript::asIScriptEngine*>(raw_engine);
     const auto* type_info = static_cast<const AngelScript::asITypeInfo*>(type);
 
     // The interpreter writes these two calls out under a guard for the type needing reference counting

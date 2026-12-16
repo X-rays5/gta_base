@@ -50,7 +50,7 @@ namespace base::asjit::runtime {
   // derives from `asITypeInfo` through a single chain, so the two pointers are the same address.
   // It is `const void*` here rather than a type the header would have to name, because the only
   // thing the caller has is an opaque bytecode word.
-  void ReleaseObject(AngelScript::asSVMRegisters* regs, void* object, const void* type) noexcept;
+  void ReleaseObject(void* engine, void* object, const void* type) noexcept;
 
   // Re-points a handle, releasing what the destination held and taking a reference on the source.
   // `asBC_REFCPY` and `asBC_RefCpyV` differ only in where the destination is - a pointer popped off
@@ -61,7 +61,7 @@ namespace base::asjit::runtime {
   // references nor owns a destructor is re-pointed by a plain store, and that is a property of the
   // type rather than of the instruction, so it is settled where the type is known and the store is
   // emitted with no call at all.
-  void AssignHandle(AngelScript::asSVMRegisters* regs, void** destination, void* source, const void* type) noexcept;
+  void AssignHandle(void* engine, void** destination, void* source, const void* type) noexcept;
 
   // The reference cast of a script object, which is `asBC_Cast`: the object on the top of the stack is
   // tested against the type the instruction names, and on a match it is published in the object
