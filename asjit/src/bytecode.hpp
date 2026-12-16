@@ -6,10 +6,36 @@
 
 #include <angelscript.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
 namespace base::asjit {
+
+  // Opcode classification as compile-time tables: the translator and the bytecode optimizer ask the
+  // same questions about an opcode once per instruction, and a table lookup replaces a switch on a
+  // value that is already bounded by the engine's opcode range.
+  inline constexpr auto kConditionalBranchTable = []() {
+    std::array<bool, AngelScript::asBC_MAXBYTECODE> table{};
+    table[AngelScript::asBC_JZ] = true;
+    table[AngelScript::asBC_JNZ] = true;
+    table[AngelScript::asBC_JS] = true;
+    table[AngelScript::asBC_JNS] = true;
+    table[AngelScript::asBC_JP] = true;
+    table[AngelScript::asBC_JNP] = true;
+    table[AngelScript::asBC_JLowZ] = true;
+    table[AngelScript::asBC_JLowNZ] = true;
+    return table;
+  }();
+
+  [[nodiscard]] constexpr bool IsConditionalBranch(AngelScript::asEBCInstr opcode) noexcept {
+    const auto index = static_cast<std::uint32_t>(opcode);
+    return index < kConditionalBranchTable.size() && kConditionalBranchTable[index];
+  }
+
+  [[nodiscard]] constexpr bool IsBranch(AngelScript::asEBCInstr opcode) noexcept {
+    return opcode == AngelScript::asBC_JMP || IsConditionalBranch(opcode);
+  }
 
   // A bytecode instruction, seen the way the interpreter sees it.
   //

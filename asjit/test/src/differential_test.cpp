@@ -3281,4 +3281,103 @@ namespace base::asjit::test {
     ExpectJitMatchesInterpreter(source, "large frame and long call chain");
   }
 
+
+  TEST(Differential, ConstantDivisorMagicDivisionMatchesInterpreter) {
+    // Every width and signedness with power-of-two, small, large, and negative constant divisors.
+    // The compiler's bytecode puts the constant in a temporary immediately before the division, which
+    // is the shape the multiply-shift peephole recognizes; edge dividends cover INT_MIN, unsigned
+    // maxima and scaling boundaries.
+    std::string functions;
+    auto emit32 = [&](const std::string& tag, const char* type, const char* literal) {
+      functions += std::string(type) + " " + tag + "_div(" + type + " x) { return x / (" + type + "(" + literal +
+                   ")); }\n";
+      functions += std::string(type) + " " + tag + "_mod(" + type + " x) { return x % (" + type + "(" + literal +
+                   ")); }\n";
+    };
+    auto emit64 = [&](const std::string& tag, const char* type, const char* literal) {
+      functions += std::string(type) + " " + tag + "_div(" + type + " x) { return x / (" + type + "(" + literal +
+                   ")); }\n";
+      functions += std::string(type) + " " + tag + "_mod(" + type + " x) { return x % (" + type + "(" + literal +
+                   ")); }\n";
+    };
+
+    const char* int_divisors[] = {"2", "3", "7", "10", "16", "255", "65537", "2147483647",
+                                  "-3", "-7", "-16", "-2147483647 - 1"};
+    const char* uint_divisors[] = {"2", "3", "7", "10", "16", "255", "65535", "2147483648", "0xFFFFFFFF"};
+    const char* int64_divisors[] = {"2", "3", "7", "10", "16", "255", "65537", "1099511628211",
+                                    "-3", "-7", "-9223372036854775807 - 1"};
+    const char* uint64_divisors[] = {"2", "3", "7", "10", "16", "255", "18446744073709551615",
+                                     "9223372036854775808", "1099511628211"};
+
+    int n = 0;
+    for (const auto* d : int_divisors) {
+      const auto tag = "di32_" + std::to_string(n++);
+      emit32(tag, "int", d);
+    }
+    n = 0;
+    for (const auto* d : uint_divisors) {
+      const auto tag = "du32_" + std::to_string(n++);
+      emit32(tag, "uint", d);
+    }
+    n = 0;
+    for (const auto* d : int64_divisors) {
+      const auto tag = "di64_" + std::to_string(n++);
+      emit64(tag, "int64", d);
+    }
+    n = 0;
+    for (const auto* d : uint64_divisors) {
+      const auto tag = "du64_" + std::to_string(n++);
+      emit64(tag, "uint64", d);
+    }
+
+    const char* int_values[] = {"0", "1", "-1", "2", "-2", "7", "-7", "123456789", "-123456789",
+                                "2147483647", "-2147483647 - 1"};
+    const char* uint_values[] = {"0", "1", "2", "7", "65535", "2147483648", "4000000000", "4294967295"};
+    const char* int64_values[] = {"0", "1", "-1", "3", "-3", "1234567890123", "-1234567890123",
+                                  "9223372036854775807", "-9223372036854775807 - 1"};
+    const char* uint64_values[] = {"0", "1", "3", "9223372036854775808", "1234567891011",
+                                   "18446744073709551615"};
+
+    std::string calls;
+    n = 0;
+    for (const auto* d : int_divisors) {
+      (void)d;
+      const auto tag = "di32_" + std::to_string(n++);
+      for (const auto* v : int_values) {
+        calls += "    show(" + tag + "_div(" + v + "));\n";
+        calls += "    show(" + tag + "_mod(" + v + "));\n";
+      }
+    }
+    n = 0;
+    for (const auto* d : uint_divisors) {
+      (void)d;
+      const auto tag = "du32_" + std::to_string(n++);
+      for (const auto* v : uint_values) {
+        calls += "    show(" + tag + "_div(" + v + "));\n";
+        calls += "    show(" + tag + "_mod(" + v + "));\n";
+      }
+    }
+    n = 0;
+    for (const auto* d : int64_divisors) {
+      (void)d;
+      const auto tag = "di64_" + std::to_string(n++);
+      for (const auto* v : int64_values) {
+        calls += "    show(" + tag + "_div(" + v + "));\n";
+        calls += "    show(" + tag + "_mod(" + v + "));\n";
+      }
+    }
+    n = 0;
+    for (const auto* d : uint64_divisors) {
+      (void)d;
+      const auto tag = "du64_" + std::to_string(n++);
+      for (const auto* v : uint64_values) {
+        calls += "    show(" + tag + "_div(" + v + "));\n";
+        calls += "    show(" + tag + "_mod(" + v + "));\n";
+      }
+    }
+
+    const std::string source = functions + "\nvoid main() {\n" + calls + "}\n";
+    ExpectJitMatchesInterpreter(source, "constant-divisor magic division");
+  }
+
 } // namespace base::asjit::test

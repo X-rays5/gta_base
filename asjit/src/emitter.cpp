@@ -4,11 +4,16 @@
 
 #include "emitter.hpp"
 
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 // The interpreter's own integer exponent routines.
 //
@@ -126,11 +131,8 @@ namespace base::asjit {
     // The low 32 bits of a float, as the integer whose bits they are. Used where a float constant has
     // to go through a general-purpose register to reach an SSE one - `movd` is the only way in, and
     // taking the bits apart by hand is the only way to get them into a form it accepts.
-    [[nodiscard]] std::uint32_t FloatBits(float value) noexcept {
-      static_assert(sizeof(std::uint32_t) == sizeof(value), "a float is not four bytes");
-      std::uint32_t bits = 0;
-      std::memcpy(&bits, &value, sizeof(bits));
-      return bits;
+    [[nodiscard]] constexpr std::uint32_t FloatBits(float value) noexcept {
+      return std::bit_cast<std::uint32_t>(value);
     }
   } // namespace
 
@@ -473,6 +475,245 @@ namespace base::asjit {
     }
     a_.mov(kScratch64, asmjit::Imm(imm));
     a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::qword_ptr(abi_.fp, VarDisp(var)), kScratch64);
+  }
+
+  namespace {
+    struct MagicU32 {
+      bool power_of_two = false;
+      std::uint8_t shift = 0; // for power-of-two
+      std::uint64_t magic = 0;
+      std::uint8_t total_shift = 0; // k = 32 + ceil(log2 d)
+    };
+
+    [[nodiscard]] MagicU32 ComputeMagicU32(std::uint32_t d) noexcept {
+      MagicU32 result;
+      if ((d & (d - 1)) == 0) {
+        result.power_of_two = true;
+        result.shift = static_cast<std::uint8_t>(std::countr_zero(d));
+        return result;
+      }
+      const int l = 32 - std::countl_zero(d);
+      const int k = 32 + l;
+      const std::uint64_t all_ones = k == 64 ? ~0ull : ((1ull << k) - 1);
+      result.magic = all_ones / d + 1;
+      result.total_shift = static_cast<std::uint8_t>(k);
+      return result;
+    }
+
+    struct MagicU64 {
+      bool power_of_two = false;
+      std::uint8_t shift = 0;
+      std::uint64_t magic = 0; // low 64 bits of M = 2^64 + magic
+      std::uint8_t l = 0;      // ceil(log2 d)
+    };
+
+    [[nodiscard]] MagicU64 ComputeMagicU64(std::uint64_t d) noexcept {
+      MagicU64 result;
+      if ((d & (d - 1)) == 0) {
+        result.power_of_two = true;
+        result.shift = static_cast<std::uint8_t>(std::countr_zero(d));
+        return result;
+      }
+      const int l = 64 - std::countl_zero(d);
+      result.l = static_cast<std::uint8_t>(l);
+      // M = ceil(2^(64+l) / d) = 2^64 + (floor((2^(64+l)-1)/d) + 1 - 2^64).
+      // Compute the low part with a 128/64 division of a value whose quotient fits 64 bits.
+      const std::uint64_t a = (l == 64 ? 0ull : (1ull << l)) - d; // 2^l - d, in (0, d)
+#if defined(_MSC_VER)
+      std::uint64_t rem = 0;
+      const std::uint64_t q = _udiv128(a - 1, ~0ull, d, &rem);
+      result.magic = q + 1;
+#else
+      // Portable fallback: binary long division of ((a-1)<<64 | ~0) by d.
+      const unsigned __int128 numerator = (static_cast<unsigned __int128>(a - 1) << 64) | ~0ull;
+      result.magic = static_cast<std::uint64_t>(numerator / d) + 1;
+#endif
+      return result;
+    }
+  } // namespace
+
+  void Emitter::EmitConstantDivMod32(std::int32_t dst, std::int32_t lhs, std::uint32_t divisor, bool is_signed,
+                                     bool remainder) {
+    const auto store_eax = [&](const asmjit::x86::Gp& reg) {
+      a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), reg.r32());
+    };
+
+    std::uint32_t d = divisor;
+    bool divisor_negative = false;
+    if (is_signed) {
+      divisor_negative = (static_cast<std::int32_t>(divisor) < 0);
+      d = divisor_negative ? (0u - divisor) : divisor;
+    }
+
+    const MagicU32 magic = ComputeMagicU32(d);
+
+    // Computes unsigned quotient of the value currently in eax (with eax<2^32) by d; result in eax.
+    const auto unsigned_quotient_in_eax = [&]() {
+      if (magic.power_of_two) {
+        if (magic.shift != 0)
+          a_.shr(kScratch32, magic.shift);
+        return;
+      }
+      a_.mov(kScratch2_64, asmjit::Imm(magic.magic));
+      a_.mul(kScratch2_64);
+      if (magic.total_shift == 64) {
+        a_.mov(kScratch32, asmjit::x86::edx);
+      } else {
+        a_.shrd(kScratch64, asmjit::x86::rdx, magic.total_shift);
+      }
+    };
+
+    if (is_signed) {
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(lhs));
+      a_.mov(kScratch2_32, kScratch32);
+      a_.sar(kScratch2_32, 31);
+      a_.xor_(kScratch32, kScratch2_32);
+      a_.sub(kScratch32, kScratch2_32); // abs(lhs), unsigned
+    } else {
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(lhs));
+    }
+
+    unsigned_quotient_in_eax();
+
+    if (!remainder) {
+      if (is_signed) {
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch2_32, VarOp32(lhs));
+        a_.sar(kScratch2_32, 31);
+        if (divisor_negative)
+          a_.not_(kScratch2_32);
+        a_.xor_(kScratch32, kScratch2_32);
+        a_.sub(kScratch32, kScratch2_32);
+      }
+      store_eax(kScratch64);
+      return;
+    }
+
+    if (is_signed) {
+      // Signed quotient in eax, needed for the remainder.
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch2_32, VarOp32(lhs));
+      a_.sar(kScratch2_32, 31);
+      if (divisor_negative)
+        a_.not_(kScratch2_32);
+      a_.xor_(kScratch32, kScratch2_32);
+      a_.sub(kScratch32, kScratch2_32);
+      a_.mov(kScratch2_32, asmjit::Imm(divisor));
+      a_.imul(kScratch32, kScratch2_32);
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch2_32, VarOp32(lhs));
+      a_.sub(kScratch2_32, kScratch32);
+      a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch2_32);
+      return;
+    }
+
+    if (magic.power_of_two) {
+      const std::uint32_t mask = d - 1;
+      if (mask == 0) {
+        a_.xor_(kScratch32, kScratch32);
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(lhs));
+        if (mask <= 0x7FFFFFFFu) {
+          a_.and_(kScratch32, asmjit::Imm(mask));
+        } else {
+          a_.mov(kScratch2_32, asmjit::Imm(mask));
+          a_.and_(kScratch32, kScratch2_32);
+        }
+      }
+      store_eax(kScratch64);
+      return;
+    }
+
+    // q in eax -> q*d low 32, x - q*d.
+    a_.mov(kScratch2_32, asmjit::Imm(divisor));
+    a_.imul(kScratch32, kScratch2_32);
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch2_32, VarOp32(lhs));
+    a_.sub(kScratch2_32, kScratch32);
+    a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch2_32);
+  }
+
+  void Emitter::EmitConstantDivMod64(std::int32_t dst, std::int32_t lhs, std::uint64_t divisor, bool is_signed,
+                                     bool remainder) {
+    const auto store_rax = [&](const asmjit::x86::Gp& reg) {
+      a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), reg);
+    };
+
+    std::uint64_t d = divisor;
+    bool divisor_negative = false;
+    if (is_signed) {
+      divisor_negative = (static_cast<std::int64_t>(divisor) < 0);
+      d = divisor_negative ? (0ull - divisor) : divisor;
+    }
+    const MagicU64 magic = ComputeMagicU64(d);
+
+    const auto load_abs_or_unsigned = [&]() {
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(lhs));
+      if (is_signed) {
+        a_.mov(kScratch2_64, kScratch64);
+        a_.sar(kScratch2_64, 63);
+        a_.xor_(kScratch64, kScratch2_64);
+        a_.sub(kScratch64, kScratch2_64);
+      }
+    };
+
+    // Computes unsigned quotient of the value currently in rax by d; result in rax.
+    const auto unsigned_quotient_in_rax = [&]() {
+      if (magic.power_of_two) {
+        if (magic.shift != 0)
+          a_.shr(kScratch64, magic.shift);
+        return;
+      }
+      a_.mov(kScratch2_64, asmjit::Imm(magic.magic));
+      a_.mul(kScratch2_64); // rdx = hi(x * m)
+      load_abs_or_unsigned(); // reload x into rax
+      a_.add(kScratch64, asmjit::x86::rdx);
+      if (magic.l == 64) {
+        a_.setc(asmjit::x86::al);
+        a_.movzx(kScratch32, asmjit::x86::al);
+      } else {
+        a_.setc(asmjit::x86::cl);
+        a_.movzx(kScratch2_32, asmjit::x86::cl);
+        a_.shr(kScratch64, magic.l);
+        a_.shl(kScratch2_64, static_cast<std::int32_t>(64 - magic.l));
+        a_.or_(kScratch64, kScratch2_64);
+      }
+    };
+
+    load_abs_or_unsigned();
+    unsigned_quotient_in_rax();
+
+    if (is_signed) {
+      // Apply quotient sign: sign(lhs) XOR sign(divisor).
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch2_64, VarOp64(lhs));
+      a_.sar(kScratch2_64, 63);
+      if (divisor_negative)
+        a_.not_(kScratch2_64);
+      a_.xor_(kScratch64, kScratch2_64);
+      a_.sub(kScratch64, kScratch2_64);
+    }
+
+    if (!remainder) {
+      store_rax(kScratch64);
+      return;
+    }
+
+    if (!is_signed && magic.power_of_two) {
+      const std::uint64_t mask = d - 1;
+      if (mask == 0) {
+        a_.xor_(kScratch64, kScratch64);
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(lhs));
+        a_.mov(kScratch2_64, asmjit::Imm(mask));
+        a_.and_(kScratch64, kScratch2_64);
+      }
+      store_rax(kScratch64);
+      return;
+    }
+
+    // Signed quotient in rax (or unsigned non-power q in rax): remainder = x - q*divisor.
+    a_.mov(asmjit::x86::rdx, kScratch64);
+    a_.mov(kScratch2_64, asmjit::Imm(divisor));
+    a_.imul(asmjit::x86::rdx, kScratch2_64);
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(lhs));
+    a_.sub(kScratch64, asmjit::x86::rdx);
+    store_rax(kScratch64);
   }
 
   void Emitter::EmitFloatBinary32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
@@ -2016,12 +2257,33 @@ namespace base::asjit {
       // own address. The interpreter stores first as well, and for a reason that does not apply here -
       // but the order costs nothing and is the one the handler reads in.
       a_.mov(Var64(ins.sword0()), kScratch64);
-      a_.mov(kScratch2_64, kScratch64);
-
-      a_.mov(asmjit::x86::r8d, size);
-      a_.xor_(asmjit::x86::edx, asmjit::x86::edx);
-      a_.mov(kScratch64, asmjit::Imm(reinterpret_cast<std::uint64_t>(static_cast<void* (*)(void*, int, std::size_t)>(&std::memset))));
-      a_.call(kScratch64);
+      if (size >= 0 && size <= 256) {
+        // Small literal buffers are common; zero them inline with SSE2 instead of calling memset.
+        a_.pxor(asmjit::x86::xmm0, asmjit::x86::xmm0);
+        std::int32_t offset = 0;
+        for (; offset + 16 <= size; offset += 16)
+          a_.movdqu(asmjit::x86::xmmword_ptr(kScratch64, offset), asmjit::x86::xmm0);
+        if (size - offset >= 8) {
+          a_.mov(asmjit::x86::qword_ptr(kScratch64, offset), 0);
+          offset += 8;
+        }
+        if (size - offset >= 4) {
+          a_.mov(asmjit::x86::dword_ptr(kScratch64, offset), 0);
+          offset += 4;
+        }
+        if (size - offset >= 2) {
+          a_.mov(asmjit::x86::word_ptr(kScratch64, offset), 0);
+          offset += 2;
+        }
+        if (size - offset >= 1)
+          a_.mov(asmjit::x86::byte_ptr(kScratch64, offset), 0);
+      } else {
+        a_.mov(kScratch2_64, kScratch64);
+        a_.mov(asmjit::x86::r8d, size);
+        a_.xor_(asmjit::x86::edx, asmjit::x86::edx);
+        a_.mov(kScratch64, asmjit::Imm(reinterpret_cast<std::uint64_t>(static_cast<void* (*)(void*, int, std::size_t)>(&std::memset))));
+        a_.call(kScratch64);
+      }
 
       return Outcome::Translated;
     }
@@ -2153,18 +2415,42 @@ namespace base::asjit {
         if (size_in_bytes - offset >= 4)
           copy4(static_cast<std::int32_t>(offset));
       } else {
-        // Past the limit, unrolling loses: the code is emitted per instruction, so a large copy would
-        // cost its own length in instructions and inflate the function for a case that is rare in a
-        // script. `rep movsb` it is, which on anything with fast-short-rep pays a fixed startup and
-        // then moves memory at uncached bandwidth.
-        //
-        // The direction flag is cleared by the calling convention and left cleared, which is the state
-        // `rep` requires. These are the only two instructions in the emitter that touch rdi or rsi,
-        // and the prologue parks them for a function that contains this opcode for that reason.
-        a_.mov(asmjit::x86::rdi, kScratch64);
-        a_.mov(asmjit::x86::rsi, asmjit::x86::rdx);
-        a_.mov(asmjit::x86::ecx, size_in_bytes);
-        a_.rep().movsb();
+        // Large copy: an SSE2 16-byte loop with a scalar tail, so it needs no string registers and
+        // leaves rdi/rsi free for variable promotion.
+        const std::int64_t chunks = size_in_bytes / 16;
+        const std::int64_t tail = size_in_bytes % 16;
+        a_.mov(asmjit::x86::r8, kScratch64);
+        if (chunks > 0) {
+          a_.mov(kScratch2_64, asmjit::Imm(chunks));
+          asmjit::Label loop = a_.new_label();
+          a_.bind(loop);
+          a_.movdqu(asmjit::x86::xmm0, asmjit::x86::xmmword_ptr(asmjit::x86::rdx));
+          a_.movdqu(asmjit::x86::xmmword_ptr(asmjit::x86::r8), asmjit::x86::xmm0);
+          a_.add(asmjit::x86::rdx, 16);
+          a_.add(asmjit::x86::r8, 16);
+          a_.dec(kScratch2_64);
+          a_.jnz(loop);
+        }
+        std::int64_t tail_offset = 0;
+        if (tail >= 8) {
+          a_.mov(kScratch2_64, asmjit::x86::qword_ptr(asmjit::x86::rdx));
+          a_.mov(asmjit::x86::qword_ptr(asmjit::x86::r8), kScratch2_64);
+          tail_offset += 8;
+        }
+        if (tail - tail_offset >= 4) {
+          a_.mov(kScratch2_32, asmjit::x86::dword_ptr(asmjit::x86::rdx, static_cast<std::int32_t>(tail_offset)));
+          a_.mov(asmjit::x86::dword_ptr(asmjit::x86::r8, static_cast<std::int32_t>(tail_offset)), kScratch2_32);
+          tail_offset += 4;
+        }
+        if (tail - tail_offset >= 2) {
+          a_.movzx(kScratch2_32, asmjit::x86::word_ptr(asmjit::x86::rdx, static_cast<std::int32_t>(tail_offset)));
+          a_.mov(asmjit::x86::word_ptr(asmjit::x86::r8, static_cast<std::int32_t>(tail_offset)), asmjit::x86::cx);
+          tail_offset += 2;
+        }
+        if (tail - tail_offset >= 1) {
+          a_.movzx(kScratch2_32, asmjit::x86::byte_ptr(asmjit::x86::rdx, static_cast<std::int32_t>(tail_offset)));
+          a_.mov(asmjit::x86::byte_ptr(asmjit::x86::r8, static_cast<std::int32_t>(tail_offset)), asmjit::x86::cl);
+        }
       }
 
       a_.add(abi_.sp, static_cast<std::int32_t>(kPtrSize));

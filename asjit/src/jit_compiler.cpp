@@ -23,14 +23,12 @@ namespace base::asjit {
     if (scriptFunc == nullptr)
       return;
 
-    FunctionCompiler::Result compiled;
-
-    {
+    const auto compiled = [&]() {
       const std::lock_guard lock(mutex_);
 
       ++stats_.functions_seen;
 
-      compiled = FunctionCompiler::Compile(runtime_, scriptFunc, options_);
+      auto result = FunctionCompiler::Compile(runtime_, scriptFunc, options_);
 
       // Counted before the decline, because a function we could not compile still has instructions and
       // leaving them out of the denominator would report the translated fraction of the functions that
@@ -41,28 +39,32 @@ namespace base::asjit {
       // regardless of whether the code around it was ever published. A function that was declined
       // outright reports none of them, so nothing in these two arrays is attributed to a function that
       // never ran.
-      stats_.instructions_total += compiled.instructions_total;
+      stats_.instructions_total += result.instructions_total;
       for (std::size_t opcode = 0; opcode < stats_.opcodes_walked.size(); ++opcode) {
-        stats_.opcodes_walked[opcode] += compiled.opcodes_walked[opcode];
-        stats_.opcodes_unimplemented[opcode] += compiled.opcodes_unimplemented[opcode];
+        stats_.opcodes_walked[opcode] += result.opcodes_walked[opcode];
+        stats_.opcodes_unimplemented[opcode] += result.opcodes_unimplemented[opcode];
       }
 
-      if (compiled.entry == nullptr) {
+      if (result.entry == nullptr) {
         ++stats_.functions_declined;
-        return;
+        return result;
       }
 
       // Recorded before it is handed out, so that the moment the engine can call CleanFunction with
       // it there is already something to compare against. Registering it after would leave a window
       // in which the engine's own bookkeeping could free a pointer this does not yet know about.
-      live_functions_.insert_or_assign(reinterpret_cast<const void*>(compiled.entry), scriptFunc);
+      live_functions_.insert_or_assign(reinterpret_cast<const void*>(result.entry), scriptFunc);
       ++stats_.functions_compiled;
-      stats_.blocks_emitted += compiled.blocks_emitted;
-      stats_.instructions_translated += compiled.instructions_translated;
-      stats_.code_size += compiled.code_size;
+      stats_.blocks_emitted += result.blocks_emitted;
+      stats_.instructions_translated += result.instructions_translated;
+      stats_.code_size += result.code_size;
       for (std::size_t opcode = 0; opcode < stats_.opcodes_translated.size(); ++opcode)
-        stats_.opcodes_translated[opcode] += compiled.opcodes_translated[opcode];
-    }
+        stats_.opcodes_translated[opcode] += result.opcodes_translated[opcode];
+      return result;
+    }();
+
+    if (compiled.entry == nullptr)
+      return;
 
     // Outside the lock, deliberately. SetJITFunction calls back into CleanFunction whenever the
     // function already had a compiled entry - which is every recompilation - and CleanFunction takes

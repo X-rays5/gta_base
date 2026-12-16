@@ -133,6 +133,12 @@ namespace base::asjit {
     void FoldShift64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count) {
       EmitShiftImmediate64(inst_id, dst, lhs, count);
     }
+    // Constant-divisor division/remainder via multiply-shift magic constants (glaze/zmij style).
+    // `divisor` must be non-zero; signed -1 is rejected by the caller to preserve INT_MIN / -1 faults.
+    void EmitConstantDivMod32(std::int32_t dst, std::int32_t lhs, std::uint32_t divisor, bool is_signed,
+                              bool remainder);
+    void EmitConstantDivMod64(std::int32_t dst, std::int32_t lhs, std::uint64_t divisor, bool is_signed,
+                              bool remainder);
 
   private:
     // The byte displacement of a script variable from the frame pointer. A variable is named by a

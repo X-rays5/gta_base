@@ -7,31 +7,10 @@
 #include "bytecode.hpp"
 
 #include <cstdint>
-#include <map>
 #include <vector>
 
 namespace base::asjit {
   namespace {
-    [[nodiscard]] bool IsConditionalBranch(AngelScript::asEBCInstr opcode) noexcept {
-      switch (opcode) {
-      case AngelScript::asBC_JZ:
-      case AngelScript::asBC_JNZ:
-      case AngelScript::asBC_JS:
-      case AngelScript::asBC_JNS:
-      case AngelScript::asBC_JP:
-      case AngelScript::asBC_JNP:
-      case AngelScript::asBC_JLowZ:
-      case AngelScript::asBC_JLowNZ:
-        return true;
-      default:
-        return false;
-      }
-    }
-
-    [[nodiscard]] bool IsBranch(AngelScript::asEBCInstr opcode) noexcept {
-      return opcode == AngelScript::asBC_JMP || IsConditionalBranch(opcode);
-    }
-
     struct Decoded {
       std::uint32_t offset = 0;
       std::uint32_t size = 0;
@@ -197,7 +176,7 @@ namespace base::asjit {
     }
 
     void ThreadJumps(ByteCode* code, const std::vector<Decoded>& instructions,
-                     const std::map<std::uint32_t, std::size_t>& index_by_offset) {
+                     const std::vector<std::int32_t>& index_by_offset) {
       for (const auto& instruction : instructions) {
         if (!IsBranch(instruction.opcode))
           continue;
@@ -209,10 +188,12 @@ namespace base::asjit {
         for (int hops = 0; hops < 16; ++hops) {
           if (resolved < 0)
             break;
-          const auto it = index_by_offset.find(static_cast<std::uint32_t>(resolved));
-          if (it == index_by_offset.end())
+          if (resolved >= static_cast<std::int64_t>(index_by_offset.size()))
             break;
-          const auto& target_instruction = instructions[it->second];
+          const auto target_index = index_by_offset[static_cast<std::size_t>(resolved)];
+          if (target_index < 0)
+            break;
+          const auto& target_instruction = instructions[static_cast<std::size_t>(target_index)];
           if (target_instruction.opcode != AngelScript::asBC_JMP)
             break;
           const Instruction jmp(code + target_instruction.offset);
@@ -238,8 +219,10 @@ namespace base::asjit {
       return;
 
     const auto length = static_cast<std::uint32_t>(length_dwords);
-    std::vector<Decoded> instructions;
-    std::map<std::uint32_t, std::size_t> index_by_offset;
+    thread_local std::vector<Decoded> instructions;
+    instructions.clear();
+    instructions.reserve(64);
+    bool has_branch = false;
 
     for (std::uint32_t pc = 0; pc < length;) {
       const Instruction ins(code + pc);
@@ -250,12 +233,22 @@ namespace base::asjit {
         return;
       if (ins.opcode() == AngelScript::asBC_JMPP)
         return; // switch tables index following JMPs by selector; leave entirely alone
-      index_by_offset.emplace(pc, instructions.size());
+      has_branch = has_branch || IsBranch(ins.opcode());
       instructions.push_back({pc, size, ins.opcode()});
       pc += size;
     }
     if (instructions.empty())
       return;
+
+    EliminateDeadStores(code, instructions);
+
+    if (!has_branch)
+      return;
+
+    thread_local std::vector<std::int32_t> index_by_offset;
+    index_by_offset.assign(length, -1);
+    for (std::size_t i = 0; i < instructions.size(); ++i)
+      index_by_offset[instructions[i].offset] = static_cast<std::int32_t>(i);
 
     // Validate branch targets before mutating anything; a malformed target means the function is not
     // in the shape this pass understands.
@@ -265,17 +258,11 @@ namespace base::asjit {
       const Instruction ins(code + instruction.offset);
       const auto next = static_cast<std::int64_t>(instruction.offset) + instruction.size;
       const auto target = next + ins.displacement();
-      if (target < 0 || target >= static_cast<std::int64_t>(length))
-        return;
-      if (index_by_offset.find(static_cast<std::uint32_t>(target)) == index_by_offset.end())
+      if (target < 0 || target >= static_cast<std::int64_t>(length) ||
+          index_by_offset[static_cast<std::size_t>(target)] < 0)
         return;
     }
 
-    // EliminateDeadStores(code, instructions);
-
-    // Re-decode after the size-preserving rewrites (offsets did not change, opcodes did).
-    for (auto& instruction : instructions)
-      instruction.opcode = static_cast<AngelScript::asEBCInstr>(*reinterpret_cast<const AngelScript::asBYTE*>(code + instruction.offset));
     ThreadJumps(code, instructions, index_by_offset);
   }
 

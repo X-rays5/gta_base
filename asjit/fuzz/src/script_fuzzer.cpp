@@ -83,6 +83,21 @@ namespace base::asjit::fuzz {
     constexpr const char* kStringLiterals[] = {
         "\"alpha\"", "\"beta\"", "\"gamma\"", "\"delta\"", "\"\"", "\"xyz123\"",
     };
+    constexpr const char* kIntConstDivisors[] = {
+        "2", "3", "7", "10", "16", "255", "65537", "-3", "-7", "-16", "-1", "2147483647",
+        "-2147483647 - 1",
+    };
+    constexpr const char* kUIntConstDivisors[] = {
+        "2", "3", "7", "10", "16", "255", "65537", "2147483648", "4294967295",
+    };
+    constexpr const char* kInt64ConstDivisors[] = {
+        "2", "3", "7", "10", "16", "255", "65537", "1099511628211", "-3", "-7", "-16",
+        "-9223372036854775807 - 1",
+    };
+    constexpr const char* kUInt64ConstDivisors[] = {
+        "2", "3", "7", "10", "16", "255", "1099511628211", "9223372036854775808",
+        "18446744073709551615",
+    };
     constexpr const char* kFloatDivisors[] = {"1.5f", "-0.75f", "2.0f", "0.5f", "4.0f"};
     constexpr const char* kDoubleDivisors[] = {"1.5", "-0.75", "2.0", "0.5", "4.0"};
 
@@ -349,7 +364,7 @@ namespace base::asjit::fuzz {
         if (depth <= 0 || rng_.Chance(3, 10))
           return IntLeaf(v);
 
-        switch (rng_.Range(15)) {
+        switch (rng_.Range(17)) {
         case 0:
           return "(-(" + IntExpr(v, depth - 1) + "))";
         case 1:
@@ -385,6 +400,10 @@ namespace base::asjit::fuzz {
             return "int(" + Int64Leaf(v) + ")";
           }
         }
+        case 14:
+          return "((" + IntExpr(v, depth - 1) + ") / int(" + PickLiteral(rng_, kIntConstDivisors) + "))";
+        case 15:
+          return "((" + IntExpr(v, depth - 1) + ") % int(" + PickLiteral(rng_, kIntConstDivisors) + "))";
         default:
           // The four-step division guard above can still hit a zero divisor, so this arm keeps the
           // non-faulting operators well represented.
@@ -396,7 +415,7 @@ namespace base::asjit::fuzz {
         if (depth <= 0 || rng_.Chance(3, 10))
           return UIntLeaf(v);
 
-        switch (rng_.Range(10)) {
+        switch (rng_.Range(12)) {
         case 0:
           return "(" + UIntExpr(v, depth - 1) + " + " + UIntExpr(v, depth - 1) + ")";
         case 1:
@@ -415,6 +434,10 @@ namespace base::asjit::fuzz {
           return "(" + UIntExpr(v, depth - 1) + " ^ " + UIntExpr(v, depth - 1) + ")";
         case 8:
           return "(" + UIntExpr(v, depth - 1) + " << ((" + UIntExpr(v, depth - 1) + ") & 31))";
+        case 9:
+          return "((" + UIntExpr(v, depth - 1) + ") / uint(" + PickLiteral(rng_, kUIntConstDivisors) + "))";
+        case 10:
+          return "((" + UIntExpr(v, depth - 1) + ") % uint(" + PickLiteral(rng_, kUIntConstDivisors) + "))";
         default:
           return "(" + UIntExpr(v, depth - 1) + " >> ((" + UIntExpr(v, depth - 1) + ") & 31))";
         }
@@ -424,7 +447,7 @@ namespace base::asjit::fuzz {
         if (depth <= 0 || rng_.Chance(3, 10))
           return Int64Leaf(v);
 
-        switch (rng_.Range(13)) {
+        switch (rng_.Range(15)) {
         case 0:
           return "(-(" + Int64Expr(v, depth - 1) + "))";
         case 1:
@@ -449,6 +472,10 @@ namespace base::asjit::fuzz {
           return "(" + Int64Expr(v, depth - 1) + " << ((" + Int64Expr(v, depth - 1) + ") & 63))";
         case 11:
           return "(" + Int64Expr(v, depth - 1) + " >> ((" + Int64Expr(v, depth - 1) + ") & 63))";
+        case 12:
+          return "((" + Int64Expr(v, depth - 1) + ") / int64(" + PickLiteral(rng_, kInt64ConstDivisors) + "))";
+        case 13:
+          return "((" + Int64Expr(v, depth - 1) + ") % int64(" + PickLiteral(rng_, kInt64ConstDivisors) + "))";
         default:
           return "((" + BoolExpr(v, depth - 1) + ") ? (" + Int64Expr(v, depth - 1) + ") : (" + Int64Expr(v, depth - 1) +
                  "))";
@@ -458,7 +485,7 @@ namespace base::asjit::fuzz {
       std::string UInt64Expr(const Vars& v, int depth) {
         if (depth <= 0 || rng_.Chance(3, 10))
           return UInt64Leaf(v);
-        switch (rng_.Range(7)) {
+        switch (rng_.Range(9)) {
         case 0:
           return "(" + UInt64Expr(v, depth - 1) + " + " + UInt64Expr(v, depth - 1) + ")";
         case 1:
@@ -471,6 +498,10 @@ namespace base::asjit::fuzz {
           return "(" + UInt64Expr(v, depth - 1) + " | " + UInt64Expr(v, depth - 1) + ")";
         case 5:
           return "(" + UInt64Expr(v, depth - 1) + " << ((" + UInt64Expr(v, depth - 1) + ") & 63))";
+        case 6:
+          return "((" + UInt64Expr(v, depth - 1) + ") / uint64(" + PickLiteral(rng_, kUInt64ConstDivisors) + "))";
+        case 7:
+          return "((" + UInt64Expr(v, depth - 1) + ") % uint64(" + PickLiteral(rng_, kUInt64ConstDivisors) + "))";
         default:
           return "(" + UInt64Expr(v, depth - 1) + " >> ((" + UInt64Expr(v, depth - 1) + ") & 63))";
         }
