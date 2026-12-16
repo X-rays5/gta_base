@@ -1,7 +1,7 @@
 CPMAddPackage(
     NAME glaze
     GITHUB_REPOSITORY stephenberry/glaze
-    GIT_TAG v8.3.0
+    GIT_TAG v9.1.0
     DOWNLOAD_ONLY YES
 )
 
