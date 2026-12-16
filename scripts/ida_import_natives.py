@@ -19,6 +19,46 @@ import idaapi
 import idc
 
 
+# The native entry points are not plain functions: the handler table holds a one-instruction jmp into
+# the body, and the body itself may start with a push/lea/xchg/ret tail-jump. Only that first jmp is
+# followed - going deeper lands in shared scattered fragments that several natives resolve to, so
+# naming there would put one native's name on another's code.
+def _direct_jump_target(insn):
+    if insn.get_canon_mnem() != "jmp":
+        return None
+    op = insn.Op1
+    if op.type in (idaapi.o_near, idaapi.o_far, idaapi.o_mem, idaapi.o_displ):
+        return op.addr
+    if op.type == idaapi.o_imm:
+        return op.value
+    return None
+
+
+def _resolve(addr):
+    """Return the target of the entry's direct jmp, if it has one."""
+    insn = idaapi.insn_t()
+    if idaapi.decode_insn(insn, addr) <= 0:
+        return addr, False
+
+    target = _direct_jump_target(insn)
+    if target is None or not idaapi.is_mapped(target) or target == idaapi.BADADDR:
+        return addr, False
+    return target, True
+
+
+def _name(addr, name):
+    # SN_NOCHECK is deliberately not used as a fallback: many natives share one handler, and forcing
+    # the name would move it off the first native and onto whichever alias came last.
+    return bool(idaapi.set_name(addr, name, idaapi.SN_CHECK | idaapi.SN_AUTO))
+
+
+def _set_proto(addr, name):
+    try:
+        idc.SetType(addr, f"void {name}(scrNativeCallContext* context)")
+    except Exception:
+        pass
+
+
 def import_native_handlers(json_file=None):
     """
     Import native handlers from JSON dump into IDA
@@ -65,6 +105,7 @@ def import_native_handlers(json_file=None):
     error_count = 0
 
     for i, handler in enumerate(handlers):
+        name = handler.get('name', f'handler_{i}')
         try:
             # RVA can be either an integer or a hex string
             rva = handler['rva']
@@ -73,9 +114,7 @@ def import_native_handlers(json_file=None):
             else:
                 rva = int(rva)
 
-            name = handler['name'].replace('::', '_').replace('<', '_').replace('>', '_')
-            return_type = handler.get('return_type', 'void')
-            params = handler.get('params', '')
+            name = name.replace('::', '_').replace('<', '_').replace('>', '_')
 
             # Skip very short or invalid names
             if len(name) < 3:
@@ -95,74 +134,26 @@ def import_native_handlers(json_file=None):
                 skip_count += 1
                 continue
 
-            # Check if first instruction is a JMP
-            insn = idaapi.insn_t()
-            decoded_len = idaapi.decode_insn(insn, addr)
-            if decoded_len <= 0:
-                print(f"  [!] Failed to decode instruction at {name} (0x{addr:X})")
-                skip_count += 1
-                continue
+            target, is_wrapper = _resolve(addr)
 
-            is_jmp = insn.get_canon_mnem() == "jmp"
-
-            if is_jmp:
-                # This is a JMP wrapper
-                # Name current function with _JMP suffix
-                jmp_name = name + "_JMP"
-                flags = idaapi.SN_CHECK | idaapi.SN_AUTO
-                if idaapi.set_name(addr, jmp_name, flags):
-                    # Set prototype on JMP wrapper
-                    if params or return_type != 'void':
-                        try:
-                            proto = f"void {jmp_name}(scrNativeCallContext* context)"
-                            idc.SetType(addr, proto)
-                        except Exception as e:
-                            print(f"    [!] Failed to set type on {jmp_name}: {e}")
-
-                    # Follow the JMP to get target
-                    target_addr = insn.Op1.addr
-                    if idaapi.is_mapped(target_addr) and target_addr != idaapi.BADADDR:
-                        # Ensure target is defined as code
-                        idaapi.create_insn(target_addr)
-
-                        # Name target function without suffix
-                        if idaapi.set_name(target_addr, name, flags):
-                            # Set prototype on target function
-                            if params or return_type != 'void':
-                                try:
-                                    proto = f"void {name}(scrNativeCallContext* context)"
-                                    idc.SetType(target_addr, proto)
-                                except Exception as e:
-                                    print(f"    [!] Failed to set type on {name}: {e}")
-                            success_count += 1
-                        else:
-                            print(f"  [!] Failed to name target {name} at 0x{target_addr:X}")
-                            skip_count += 1
-                    else:
-                        print(f"  [!] Invalid target address for JMP at {jmp_name} (0x{addr:X})")
-                        skip_count += 1
-                else:
-                    print(f"  [!] Failed to set name {jmp_name} at 0x{addr:X}")
+            if is_wrapper:
+                # Name the entry as a wrapper, and the body as the native itself.
+                if not _name(addr, name + "_JMP"):
+                    print(f"  [!] Failed to set name {name}_JMP at 0x{addr:X}")
                     skip_count += 1
+                    continue
+                _set_proto(addr, name + "_JMP")
             else:
-                # Regular function (not a JMP)
-                flags = idaapi.SN_CHECK | idaapi.SN_AUTO
-                if idaapi.set_name(addr, name, flags):
-                    # Try to set function prototype
-                    if params or return_type != 'void':
-                        try:
-                            proto = f"void {name}(scrNativeCallContext* context)"
-                            idc.SetType(addr, proto)
-                        except Exception as e:
-                            print(f"    [!] Failed to set type on {name}: {e}")
+                target = addr
 
-                    success_count += 1
-                    if success_count % 500 == 0:
-                        print(f"  [*] Named {success_count} functions...")
-                else:
-                    # Skip if we can't name it (tail byte, etc.)
-                    print(f"  [!] Failed to set name {name} at 0x{addr:X}")
-                    skip_count += 1
+            if _name(target, name):
+                _set_proto(target, name)
+                success_count += 1
+                if success_count % 500 == 0:
+                    print(f"  [*] Named {success_count} functions...")
+            else:
+                print(f"  [!] Failed to name target {name} at 0x{target:X}")
+                skip_count += 1
 
         except Exception as e:
             print(f"  [!] Error processing handler {i} ({name}): {type(e).__name__}: {e}")
