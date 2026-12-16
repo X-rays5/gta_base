@@ -69,6 +69,16 @@ namespace base::menu::hotkey {
     virtual void KeyDown(std::uint32_t vk_key, ModifierKey modifier) override;
     virtual void KeyUp(std::uint32_t vk_key, ModifierKey modifier) override;
 
+    /**
+     * Nothing: a hotkey is a virtual key code - it is stored as one and named by one when it is shown -
+     * so a button cannot be bound as one, and a button pressed while one is being bound does not bind.
+     */
+    virtual void KeyDown(SDL_GamepadButton button) override;
+    virtual void KeyUp(SDL_GamepadButton button) override;
+
+    /// Nothing for the same reason as the two above: a gamepad going away holds nothing here.
+    virtual void GamepadRemoved() override;
+
   private:
     const std::size_t key_event_listener_id_;
     ankerl::unordered_dense::map<Hotkey, std::shared_ptr<options::BaseOption>> key_opt_map_;

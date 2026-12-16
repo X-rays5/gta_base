@@ -23,6 +23,7 @@ namespace base::menu::util {
 
   KeyEventWatcher::KeyEventWatcher() {
     wndproc_handler_id_ = hooking::kWNDPROC->AddWndProcHandler(this);
+    sdl_event_handler_id_ = sdl::kSDL_EVENT_MANAGER->AddSDLEventHandler(this);
 
     kKEY_EVENT_WATCHER = this;
   }
@@ -31,6 +32,7 @@ namespace base::menu::util {
     kKEY_EVENT_WATCHER = nullptr;
 
     hooking::kWNDPROC->RemoveWndProcHandler(wndproc_handler_id_);
+    sdl::kSDL_EVENT_MANAGER->RemoveSDLEventHandler(sdl_event_handler_id_);
   }
 
   void KeyEventWatcher::OnWndProc(HWND, const UINT msg, const WPARAM wparam, LPARAM) {
@@ -49,6 +51,39 @@ namespace base::menu::util {
         if (handler) {
           kTHREAD_POOL->emplace_back([handler, wparam] {
             handler->KeyUp(static_cast<std::uint32_t>(wparam), DetermineModifierKey());
+          });
+        }
+      }
+    }
+  }
+
+  void KeyEventWatcher::HandleSDLEvent(const SDL_Event& event) {
+    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+      auto button = static_cast<SDL_GamepadButton>(event.gbutton.button);
+      common::concurrency::ScopedSpinlock lock(spinlock_);
+      for (auto* handler : event_listeners_ | std::views::values) {
+        if (handler) {
+          kTHREAD_POOL->emplace_back([handler, button] {
+            handler->KeyDown(button);
+          });
+        }
+      }
+    } else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+      auto button = static_cast<SDL_GamepadButton>(event.gbutton.button);
+      common::concurrency::ScopedSpinlock lock(spinlock_);
+      for (auto* handler : event_listeners_ | std::views::values) {
+        if (handler) {
+          kTHREAD_POOL->emplace_back([handler, button] {
+            handler->KeyUp(button);
+          });
+        }
+      }
+    } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+      common::concurrency::ScopedSpinlock lock(spinlock_);
+      for (auto* handler : event_listeners_ | std::views::values) {
+        if (handler) {
+          kTHREAD_POOL->emplace_back([handler] {
+            handler->GamepadRemoved();
           });
         }
       }

@@ -136,6 +136,14 @@ namespace base::menu::ui {
       return is_menu_opened_;
     }
 
+    /// Whether the player is holding the menu's toggle right now - the bumpers of the chord, or the
+    /// menu key. The game is kept off the buttons the chord is made of for as long as it is held,
+    /// rather than only once the menu is up: it acts on them in the frame they are pressed, and on
+    /// their own they are the weapon wheel and cover on foot and the handbrake in a vehicle.
+    [[nodiscard]] bool IsMenuToggleHeld() const {
+      return menu_ui_key_state_.IsKeyHeld(VK_INSERT);
+    }
+
     std::shared_ptr<Theme> GetTheme() {
       return ui_props_.theme;
     }
@@ -204,8 +212,17 @@ namespace base::menu::ui {
     void SyncHeader();
 
     MenuRenderProperties ui_props_{};
-    util::KeyState menu_ui_key_state_ = {{VK_INSERT, VK_BACK}, ui_props_.menu_ui_key_state_cooldown};
-    util::KeyState menu_ui_navigation = {{VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN}, ui_props_.menu_ui_navigation_key_state_cooldown};
+    // The controller side of these follows GTA V's interaction menu - the D-pad walks it and changes
+    // the option under it, A takes the option and B backs out of it - except for the toggle: View is
+    // what GTA V opens its own interaction menu with, so the menu is toggled with both bumpers at
+    // once, which nothing else in the game takes for a menu and cannot be pressed by accident.
+    util::KeyState menu_ui_key_state_ = {{{VK_INSERT, {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER}}, {VK_BACK, SDL_GAMEPAD_BUTTON_EAST}}, ui_props_.menu_ui_key_state_cooldown};
+    util::KeyState menu_ui_navigation = {{{VK_UP, SDL_GAMEPAD_BUTTON_DPAD_UP},
+                                          {VK_DOWN, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+                                          {VK_LEFT, SDL_GAMEPAD_BUTTON_DPAD_LEFT},
+                                          {VK_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+                                          {VK_RETURN, SDL_GAMEPAD_BUTTON_SOUTH}}, ui_props_.menu_ui_navigation_key_state_cooldown};
+    // Keyboard only: the interaction menu has nothing that saves a setting or binds a key.
     util::KeyState option_interaction = {{VK_F11, VK_F12}, ui_props_.option_interaction_key_state_cooldown};
     ankerl::unordered_dense::map<std::string, std::shared_ptr<Submenu>> submenus_;
     /**

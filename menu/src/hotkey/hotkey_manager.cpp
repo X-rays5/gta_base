@@ -3,9 +3,9 @@
 //
 
 #include "hotkey_manager.hpp"
-#include "../options/base_option.hpp"
 #include <base-common/fs/vfs.hpp>
 #include <enchantum/enchantum.hpp>
+#include "../options/base_option.hpp"
 
 #include "../options/option_registry.hpp"
 #include "../ui/menu_renderer.hpp"
@@ -22,7 +22,7 @@ namespace base::menu::hotkey {
         const auto registered_keys = ui::kMENU_RENDERER->GetRegisteredKeys();
         menu_ui_keys.insert(registered_keys.begin(), registered_keys.end());
       }
-      
+
       if (menu_ui_keys.contains(vk_key)) {
         return true;
       }
@@ -152,6 +152,18 @@ namespace base::menu::hotkey {
 
   void HotkeyManager::KeyUp(std::uint32_t, ModifierKey) {
    // don't care
+  }
+
+  void HotkeyManager::KeyDown(SDL_GamepadButton) {
+    // don't care
+  }
+
+  void HotkeyManager::KeyUp(SDL_GamepadButton) {
+    // don't care
+  }
+
+  void HotkeyManager::GamepadRemoved() {
+    // don't care
   }
 
   void HotkeyManager::KeyForRegistration(const std::uint32_t vk_key, const ModifierKey modifier) {
