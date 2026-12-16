@@ -34,6 +34,33 @@ namespace base::menu::feature {
         natives::PAD::DISABLE_CONTROL_ACTION(0, 300, true); // INPUT_REPLAY_FFWD
         natives::PAD::DISABLE_CONTROL_ACTION(0, 307, true); // INPUT_REPLAY_ADVANCE
         natives::PAD::DISABLE_CONTROL_ACTION(0, 308, true); // INPUT_REPLAY_BACK
+        // What the menu's own buttons are to the game when the player is on a controller: the frontend
+        // controls above stop it walking its menus behind this one, and these stop the player jumping,
+        // reloading and punching their way through an option, changing weapon or radio station with the
+        // D-pad that walks the menu, and bringing GTA's interaction menu up under this one with View.
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 21, true); // INPUT_SPRINT
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 22, true); // INPUT_JUMP
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 37, true); // INPUT_SELECT_WEAPON
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 44, true); // INPUT_COVER
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 45, true); // INPUT_RELOAD
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 51, true); // INPUT_CONTEXT
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 76, true); // INPUT_VEH_HANDBRAKE
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 244, true); // INPUT_INTERACTION_MENU
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 263, true); // INPUT_MELEE_ATTACK1
+      }
+    }
+
+    /// Keeps the game off the buttons the menu is toggled with while they are held.
+    ///
+    /// This is not the same as while the menu is up: the toggle is both bumpers, and the game acts on
+    /// them in the frame they are pressed - before the menu has opened, and while it is fading closed
+    /// with the player still holding them. Released, each is its own thing again, which is what leaves
+    /// GTA's weapon wheel and handbrake to the player.
+    void DisableMenuToggleButtons() {
+      if (ui::kMENU_RENDERER->IsMenuToggleHeld()) {
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 37, true); // INPUT_SELECT_WEAPON
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 44, true); // INPUT_COVER
+        natives::PAD::DISABLE_CONTROL_ACTION(0, 76, true); // INPUT_VEH_HANDBRAKE
       }
     }
 
@@ -91,6 +118,7 @@ namespace base::menu::feature {
 
     if (ui::kMENU_RENDERER) {
       DisableGameUIInteractWhenMenuOpened();
+      DisableMenuToggleButtons();
     }
 
     if (render::kRENDERER && render::kRENDERER->IsCursorVisible()) {
