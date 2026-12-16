@@ -60,9 +60,28 @@ namespace base::menu::options {
     }
 
     virtual void execute(std::shared_ptr<argparse::ArgumentParser> args) override final {
-      DispatchToOptionThread([this, &args] {
+      // An option whose body hands its own work over has nothing left to dispatch: running it here
+      // costs the thread it was reached from, which is the one the body wants to read its arguments
+      // on, and handing it over a second time only adds a turn of latency to work already queued.
+      if (HandsOverItsOwnWork()) {
+        runCommand(args);
+        return;
+      }
+
+      // The parser is taken into the body rather than referred to: what DispatchToOptionThread is
+      // handed runs later - on the game script thread or on the pool - and by then this frame, and the
+      // last other reference to the parser, are both gone. A reference to it here is a dangling one,
+      // which is a read of freed memory the moment the option runs.
+      DispatchToOptionThread([this, args] {
         runCommand(args);
       });
+    }
+
+    /// Whether runCommand hands the work it does to the thread it belongs on itself, which is what an
+    /// option whose work is a script callback does: there is no native call to place on a thread, the
+    /// callback is queued by the option, and a dispatch here would queue the queueing.
+    virtual bool HandsOverItsOwnWork() const {
+      return false;
     }
 
     virtual bool IsHotkeyAble() const {

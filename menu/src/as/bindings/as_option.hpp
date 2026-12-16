@@ -92,6 +92,13 @@ namespace base::menu::as::bindings::option {
       return !callback_decl_.empty();
     }
 
+    /// Nothing this option does is a native call to be placed on the game thread: runCommand reads the
+    /// command line where it was reached from and queues the callback itself, so a dispatch of its own
+    /// would only queue the queueing.
+    [[nodiscard]] virtual bool HandsOverItsOwnWork() const override {
+      return true;
+    }
+
   protected:
     /// Runs the script's callback for the command line `args` was parsed from, on the game task
     /// executor's thread - which is where the caller queued this. The callback is driven to its end
