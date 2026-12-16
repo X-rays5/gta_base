@@ -4,6 +4,8 @@
 
 #include "runtime.hpp"
 
+#include "bytecode.hpp"
+
 // The engine's own entry point for calling a registered function, declared rather than reached
 // through a header - the same arrangement, for the same reason, as the `as_powi` block at the top of
 // emitter.cpp, and that comment is the long version. In short: `as_callfunc.h` is an internal header,
@@ -79,7 +81,7 @@ namespace AngelScript {
   // fails the link rather than reading the wrong offset. `asBC_ALLOC`'s script-object branch uses it to
   // reach the slot the caller reserved for the new object's address - the engine's own computation of
   // where that slot is, rather than a second one derived from the signature here.
-  class asCScriptFunction {
+  class asCScriptFunction : public asIScriptFunction {
   public:
     int GetSpaceNeededForArguments();
   };
@@ -141,8 +143,16 @@ namespace base::asjit::runtime {
   }
 
   void ReleaseObject(void* engine, void* object, const void* type) noexcept {
-    static_cast<AngelScript::asIScriptEngine*>(engine)->ReleaseScriptObject(
-        object, static_cast<const AngelScript::asITypeInfo*>(type));
+    const auto* type_info = static_cast<const AngelScript::asITypeInfo*>(type);
+    // Script classes are asIScriptObject; their release behaviour is a thunk that calls Release().
+    // Calling it directly skips the engine lookup and generic thunk on the hot handle path.
+    if ((type_info->GetFlags() & AngelScript::asOBJ_SCRIPT_OBJECT) != 0 &&
+        (type_info->GetFlags() & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
+      if (object != nullptr)
+        static_cast<AngelScript::asIScriptObject*>(object)->Release();
+      return;
+    }
+    static_cast<AngelScript::asIScriptEngine*>(engine)->ReleaseScriptObject(object, type_info);
   }
 
   bool ReturnFromScriptFunction(AngelScript::asSVMRegisters* regs, std::int32_t stack_words) noexcept {
@@ -178,32 +188,67 @@ namespace base::asjit::runtime {
     return true;
   }
 
-  void EnterScriptFunction(AngelScript::asSVMRegisters* regs, void* engine, int function_id) noexcept {
-    auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
+  namespace {
+    constexpr AngelScript::asUINT kMaxDirectCallDepth = 64;
 
-    // Three things in this function were each worth an indirect call at one point, and the two that are
-    // gone are gone because they are on the path a call-heavy script walks once per call. `GetEngine`
-    // was one - its result is now an immediate the caller resolved while translating, for the reason the
-    // header gives. `GetFunctionById` was the other: it is virtual, and it is `GetScriptFunction` with
-    // nothing added, so naming the engine's own lookup directly turns an indirect call into a direct
-    // one against a table that is going to be touched anyway. What is left is the call that does the
-    // work, `CallScriptFunction`, and no test around it that the interpreter does not also make.
+    // Runs a freshly entered script frame natively if its function is compiled. Returns true when it
+    // ran to a RET and the frame was popped again; false leaves the caller to hand control to the VM.
+    bool RunCompiledCallee(AngelScript::asSVMRegisters* regs, AngelScript::asIScriptFunction* function) noexcept {
+      auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
+      auto* public_context = reinterpret_cast<AngelScript::asIScriptContext*>(context);
+      if (!function || regs->doProcessSuspend)
+        return false;
+
+      if (public_context->GetCallstackSize() >= static_cast<AngelScript::asUINT>(kMaxDirectCallDepth))
+        return false;
+
+      const auto jit = function->GetJITFunction();
+      if (jit == nullptr)
+        return false;
+
+      // The callee's bytecode starts with the asBC_JitEntry whose pointer argument names the compiled
+      // entry block. If the function had no entry there, leave it to the interpreter.
+      auto* const program = regs->programPointer;
+      if (program == nullptr || *reinterpret_cast<const AngelScript::asBYTE*>(program) != AngelScript::asBC_JitEntry)
+        return false;
+      const auto jit_arg = static_cast<AngelScript::asPWORD>(asBC_PTRARG(program));
+      if (jit_arg == 0)
+        return false;
+
+      jit(regs, jit_arg);
+
+      // If the callee handed off to the interpreter (suspend, exception, unsupported instruction) the
+      // VM owns the rest. Only a stop on a RET can be completed here.
+      if (regs->doProcessSuspend || regs->programPointer == nullptr ||
+          *reinterpret_cast<const AngelScript::asBYTE*>(regs->programPointer) != AngelScript::asBC_RET)
+        return false;
+
+      const auto stack_words = static_cast<std::int32_t>(asBC_WORDARG0(regs->programPointer));
+      context->PopCallState();
+      regs->stackPointer += stack_words;
+      return true;
+    }
+  } // namespace
+
+  bool EnterScriptFunction(AngelScript::asSVMRegisters* regs, void* engine, int function_id) noexcept {
+    auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
     auto* function = static_cast<AngelScript::asCScriptEngine*>(engine)->GetScriptFunction(function_id);
 
     // The id is the instruction's argument and indexes the same engine-wide table the interpreter's own
     // handler indexes, so this is the identifier the compiler wrote met by the one the engine issued.
     // The interpreter asserts the result is not null rather than testing it, and it cannot be null for
-    // any bytecode the compiler emits. Returning leaves the published registers describing the call
-    // site, so the VM resumes the caller at the instruction after the call - which is the wrong thing to
-    // do, and is deliberately the *last* wrong thing: the alternative is dereferencing the null inside
-    // the engine, and the resume point is one the caller can survive.
+    // any bytecode the compiler emits. Returning false leaves the published registers describing the
+    // call site, so the VM resumes the caller at the instruction after the call - which is the wrong
+    // thing to do, and is deliberately the *last* wrong thing: the alternative is dereferencing the
+    // null inside the engine, and the resume point is one the caller can survive.
     if (function == nullptr)
-      return;
+      return false;
 
     context->CallScriptFunction(function);
+    return RunCompiledCallee(regs, function);
   }
 
-  void EnterInterfaceMethod(AngelScript::asSVMRegisters* regs, void* engine, int function_id) noexcept {
+  bool EnterInterfaceMethod(AngelScript::asSVMRegisters* regs, void* engine, int function_id) noexcept {
     auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
     auto* function = static_cast<AngelScript::asCScriptEngine*>(engine)->GetScriptFunction(function_id);
 
@@ -218,20 +263,40 @@ namespace base::asjit::runtime {
     // gets, because this returns to the `asBC_JitEntry` that entered the block and that handler checks
     // the status before dispatching anything else.
     if (function == nullptr)
-      return;
+      return false;
 
     context->CallInterfaceMethod(function);
+    auto* public_context = reinterpret_cast<AngelScript::asIScriptContext*>(context);
+    return RunCompiledCallee(regs, public_context->GetFunction(0));
+  }
+
+  void ReleaseScriptHandle(void* object) noexcept {
+    if (object != nullptr)
+      static_cast<AngelScript::asIScriptObject*>(object)->Release();
+  }
+
+  void AssignScriptHandle(void** destination, void* source) noexcept {
+    if (*destination != nullptr)
+      static_cast<AngelScript::asIScriptObject*>(*destination)->Release();
+    if (source != nullptr)
+      static_cast<AngelScript::asIScriptObject*>(source)->AddRef();
+    *destination = source;
   }
 
   void AssignHandle(void* raw_engine, void** destination, void* source, const void* type) noexcept {
     auto* engine = static_cast<AngelScript::asIScriptEngine*>(raw_engine);
     const auto* type_info = static_cast<const AngelScript::asITypeInfo*>(type);
 
-    // The interpreter writes these two calls out under a guard for the type needing reference counting
-    // and null tests on both pointers. The guard is a property of the type alone, so it is settled
-    // where the type is known and never reaches here - and both entry points begin with a null test
-    // of their own, so the pointer tests are inside the engine's rather than repeated outside it.
-    //
+    if ((type_info->GetFlags() & AngelScript::asOBJ_SCRIPT_OBJECT) != 0 &&
+        (type_info->GetFlags() & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
+      if (*destination != nullptr)
+        static_cast<AngelScript::asIScriptObject*>(*destination)->Release();
+      if (source != nullptr)
+        static_cast<AngelScript::asIScriptObject*>(source)->AddRef();
+      *destination = source;
+      return;
+    }
+
     // The order is the interpreter's, and the store has to be last: the old value in the destination
     // is what is being released, and writing the new one over it first would lose the only reference
     // to it. The same two calls in the other order would leak every handle a script ever reassigns.
@@ -241,7 +306,7 @@ namespace base::asjit::runtime {
     *destination = source;
   }
 
-  void CastHandle(AngelScript::asSVMRegisters* regs, void* engine, std::int32_t type_id) noexcept {
+  void CastHandle(AngelScript::asSVMRegisters* regs, void* engine, const void* target_type) noexcept {
     auto* script_engine = static_cast<AngelScript::asIScriptEngine*>(engine);
 
     // The operand is one level of indirection away from the object: the stack slot holds the address
@@ -263,7 +328,7 @@ namespace base::asjit::runtime {
       // to the pool for another type to take. A pointer kept from translation time would be another
       // type's answers, not a stale pointer that crashes.
       const auto* from = object->GetObjectType();
-      const auto* to = script_engine->GetTypeInfoById(type_id);
+      const auto* to = static_cast<const AngelScript::asITypeInfo*>(target_type);
 
       // The one place this is not a transcription of the handler. `GetObjectTypeFromTypeId` - the
       // internal lookup the handler uses - additionally discards a type that is not an object type,
@@ -272,7 +337,8 @@ namespace base::asjit::runtime {
       // else the extra null would only have reached the same answer, because `Implements` and
       // `DerivesFrom` compare against `to` and never dereference it - and the second of the two
       // compares `this`, which is an object type and so cannot be the null.
-      if (from != nullptr && to != nullptr && (from->Implements(to) || from->DerivesFrom(to))) {
+      if (from != nullptr && to != nullptr &&
+          (from == to || from->Implements(to) || from->DerivesFrom(to))) {
         // The object is published *before* the reference is taken, in the handler's order, and the
         // object type is cleared rather than set: the register now holds a pointer the engine has
         // counted, and marking it as a typed object would tell the consumer to manage what has
@@ -285,7 +351,10 @@ namespace base::asjit::runtime {
         // null wherever a cast can be reached, so clearing it here would be a store the interpreter
         // does not make. Matching that is the point - a translation that tidied it up would be
         // changing an observable the interpreter leaves alone.
-        script_engine->AddRefScriptObject(object, from);
+        if ((from->GetFlags() & AngelScript::asOBJ_SCRIPT_OBJECT) != 0)
+          object->AddRef();
+        else
+          script_engine->AddRefScriptObject(object, from);
       }
     }
 
@@ -295,7 +364,7 @@ namespace base::asjit::runtime {
     regs->stackPointer += AS_PTR_SIZE;
   }
 
-  void AllocateScriptObject(AngelScript::asSVMRegisters* regs, void* engine, const void* type, int constructor_id) noexcept {
+  bool AllocateScriptObject(AngelScript::asSVMRegisters* regs, void* engine, const void* type, int constructor_id) noexcept {
     auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
     auto* allocator = static_cast<AngelScript::asCScriptEngine*>(engine);
     auto* object_type = static_cast<AngelScript::asCObjectType*>(const_cast<void*>(type));
@@ -315,7 +384,7 @@ namespace base::asjit::runtime {
     // intact, which is the failure this component can survive and dereferencing is not.
     auto* constructor = allocator->GetScriptFunction(constructor_id);
     if (constructor == nullptr)
-      return;
+      return false;
 
     // The caller reserved a slot for the new object's address, and where it sits is a function of the
     // constructor's signature - which is the engine's answer to give, not this component's to work out.
@@ -336,6 +405,7 @@ namespace base::asjit::runtime {
     regs->programPointer += 2 + AS_PTR_SIZE;
 
     context->CallScriptFunction(constructor);
+    return RunCompiledCallee(regs, constructor);
   }
 
   void ConstructValueObject(AngelScript::asSVMRegisters* regs, void* engine, const void* type, int constructor_id) noexcept {
@@ -396,7 +466,7 @@ namespace base::asjit::runtime {
       *slot = nullptr;
   }
 
-  bool EnterFunctionPointer(AngelScript::asSVMRegisters* regs, std::int32_t frame_offset) noexcept {
+  int EnterFunctionPointer(AngelScript::asSVMRegisters* regs, std::int32_t frame_offset) noexcept {
     auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
 
     // The variable is named as a distance below the frame pointer, in the dwords the bytecode counts in,
@@ -414,11 +484,11 @@ namespace base::asjit::runtime {
     // outcome this cannot. The interpreter's `asASSERT(false)` default for the remaining kinds is left to
     // it for the same reason - a kind this component has no case for is not one it should invent one for.
     if (function == nullptr)
-      return false;
+      return 0;
 
     const auto kind = function->GetFuncType();
     if (kind != AngelScript::asFUNC_SCRIPT && kind != AngelScript::asFUNC_SYSTEM && kind != AngelScript::asFUNC_DELEGATE)
-      return false;
+      return 0;
 
     // `asBC_CallPtr` is one dword, and the interpreter advances the context's program pointer past it
     // before every branch below - so this runs after the kind is known and before anything is called,
@@ -430,13 +500,13 @@ namespace base::asjit::runtime {
       // A plain script function pointer. The call is the one `asBC_CALL` makes, reached by a different
       // route to the same routine - and the frame is built by the engine there too.
       context->CallScriptFunction(reinterpret_cast<AngelScript::asCScriptFunction*>(function));
-      return true;
+      return RunCompiledCallee(regs, function) ? 2 : 1;
 
     case AngelScript::asFUNC_SYSTEM:
       // A pointer to a registered function. There is no frame to build; the engine's marshaller is
       // entered and hands back the number of dwords it consumed, exactly as `asBC_CALLSYS` reads it.
       regs->stackPointer += AngelScript::CallSystemFunction(function->GetId(), context);
-      return true;
+      return 2;
 
     case AngelScript::asFUNC_DELEGATE: {
       // A method bound to an object, which is the one kind that carries its own receiver: the object
@@ -451,14 +521,15 @@ namespace base::asjit::runtime {
       auto* target = function->GetDelegateFunction();
       if (target->GetFuncType() == AngelScript::asFUNC_SYSTEM) {
         regs->stackPointer += AngelScript::CallSystemFunction(target->GetId(), context);
-      } else {
-        context->CallInterfaceMethod(reinterpret_cast<AngelScript::asCScriptFunction*>(target));
+        return 2;
       }
-      return true;
+      context->CallInterfaceMethod(reinterpret_cast<AngelScript::asCScriptFunction*>(target));
+      auto* public_context = reinterpret_cast<AngelScript::asIScriptContext*>(context);
+      return RunCompiledCallee(regs, public_context->GetFunction(0)) ? 2 : 1;
     }
 
     default:
-      return false;
+      return 0;
     }
   }
 

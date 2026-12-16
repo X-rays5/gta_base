@@ -27,6 +27,8 @@ add_library(${PROJECT_NAME} STATIC
         src/jit_compiler.cpp
         src/asjit.hpp
         src/asjit.cpp
+        src/bytecode_optimizer.hpp
+        src/bytecode_optimizer.cpp
 )
 add_library(base::${PROJECT_NAME} ALIAS ${PROJECT_NAME})
 

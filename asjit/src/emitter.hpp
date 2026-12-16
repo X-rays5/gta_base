@@ -34,6 +34,12 @@ namespace base::asjit {
       asmjit::x86::Gp sp;
       // Mirrors regs->stackFramePointer, likewise a byte address.
       asmjit::x86::Gp fp;
+      // Mirrors regs->valueRegister.
+      asmjit::x86::Gp value;
+
+      // Frame variables allocated to native registers for this function.
+      const PromotedVar* promoted = nullptr;
+      std::size_t promoted_count = 0;
     };
 
     Emitter(asmjit::x86::Assembler& assembler, const Abi& abi) noexcept : a_(assembler), abi_(abi) {}
@@ -118,6 +124,16 @@ namespace base::asjit {
     // eventually disagree with it.
     [[nodiscard]] Outcome Emit(const Instruction& instr, asmjit::Label* out_fault);
 
+    // Direct constant-folding entry points used by whole-instruction peepholes in the JIT compiler.
+    void FoldStore32(std::int32_t var, std::uint32_t imm) { StoreVarImm32(var, imm); }
+    void FoldStore64(std::int32_t var, std::uint64_t imm) { StoreVarImm64(var, imm); }
+    void FoldShift32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count) {
+      EmitShiftImmediate32(inst_id, dst, lhs, count);
+    }
+    void FoldShift64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count) {
+      EmitShiftImmediate64(inst_id, dst, lhs, count);
+    }
+
   private:
     // The byte displacement of a script variable from the frame pointer. A variable is named by a
     // signed word counting `asDWORD`s below the frame pointer, so this is that word scaled by four and
@@ -132,10 +148,40 @@ namespace base::asjit {
     [[nodiscard]] asmjit::x86::Mem Var16(std::int32_t var) const noexcept;
     [[nodiscard]] asmjit::x86::Mem Var8(std::int32_t var) const noexcept;
 
-    // The scratch slots the prologue's caller-facing arguments live in. Both are named together so
-    // that the one place that depends on the native function's signature stays visible.
-    [[nodiscard]] asmjit::x86::Mem ValueRegister32() const noexcept;
-    [[nodiscard]] asmjit::x86::Mem ValueRegister64() const noexcept;
+    // The value register lives in a native register for the duration of compiled code and is synced
+    // with regs->valueRegister at exits and around calls that can observe or overwrite it.
+    [[nodiscard]] asmjit::x86::Gp ValueRegister32() const noexcept;
+    [[nodiscard]] asmjit::x86::Gp ValueRegister64() const noexcept;
+
+    // Frame variable as a generic instruction operand, register when promoted and frame memory
+    // otherwise. Callers use the instruction-id emitter form so one sequence handles both.
+    [[nodiscard]] const PromotedVar* Promoted(std::int32_t var) const noexcept;
+    [[nodiscard]] bool IsPromoted(std::int32_t var) const noexcept;
+    [[nodiscard]] asmjit::Operand VarOp32(std::int32_t var) const noexcept;
+    [[nodiscard]] asmjit::Operand VarOp64(std::int32_t var) const noexcept;
+
+    void EmitBinary32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs, bool commutative);
+    void EmitBinary64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs, bool commutative);
+    void EmitShift32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count);
+    void EmitShift64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count);
+    void EmitShiftImmediate32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count);
+    void EmitShiftImmediate64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count);
+    void EmitImmediateOp32(unsigned inst_id, std::int32_t dst, std::int32_t src, std::int32_t imm);
+    void EmitMultiplyImmediate32(std::int32_t dst, std::int32_t src, std::int32_t imm);
+
+    [[nodiscard]] bool IsXmmPromoted(std::int32_t var) const noexcept;
+    [[nodiscard]] asmjit::Operand VarOpF32(std::int32_t var) const noexcept;
+    [[nodiscard]] asmjit::Operand VarOpF64(std::int32_t var) const noexcept;
+    void LoadVarBits32(std::int32_t var, const asmjit::x86::Gp& dst);
+    void StoreVarBits32(std::int32_t var, const asmjit::x86::Gp& src);
+    void LoadVarBits64(std::int32_t var, const asmjit::x86::Gp& dst);
+    void StoreVarBits64(std::int32_t var, const asmjit::x86::Gp& src);
+    void StoreVarImm32(std::int32_t var, std::uint32_t imm);
+    void StoreVarImm64(std::int32_t var, std::uint64_t imm);
+    void EmitFloatBinary32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
+                           bool commutative);
+    void EmitFloatBinary64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
+                           bool commutative);
 
     // Branches to a fault exit when `pointer` reads as zero, and hands the exit's label back through
     // `out_fault`. Seven instructions all begin with the same "this pointer must not be null" test and
@@ -178,7 +224,7 @@ namespace base::asjit {
     // The right operand is always a register, which is what the SSE compare instruction takes - the
     // caller loads a variable or a constant into it. This is `xmm1` by convention, and the helper
     // leaves it alone.
-    void EmitFloatCompareToValueRegister(const asmjit::x86::Mem& lhs, const asmjit::x86::Vec& rhs, bool is_double);
+    void EmitFloatCompareToValueRegister(const asmjit::Operand& lhs, const asmjit::x86::Vec& rhs, bool is_double);
 
     asmjit::x86::Assembler& a_;
     Abi abi_;

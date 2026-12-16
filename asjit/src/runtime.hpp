@@ -52,6 +52,11 @@ namespace base::asjit::runtime {
   // thing the caller has is an opaque bytecode word.
   void ReleaseObject(void* engine, void* object, const void* type) noexcept;
 
+  // Script-class specializations chosen at translation time from the type flags, so the hot path does
+  // not re-read flags through the type-info interface on every instruction.
+  void ReleaseScriptHandle(void* object) noexcept;
+  void AssignScriptHandle(void** destination, void* source) noexcept;
+
   // Re-points a handle, releasing what the destination held and taking a reference on the source.
   // `asBC_REFCPY` and `asBC_RefCpyV` differ only in where the destination is - a pointer popped off
   // the stack in one, a frame variable named by the instruction in the other - and share this body,
@@ -92,7 +97,7 @@ namespace base::asjit::runtime {
   // temporary and a cast of a local are the same instruction. This advances the stack pointer by the
   // slot, which the caller reloads - the interpreter's handler does the same addition at the same
   // point, after everything else.
-  void CastHandle(AngelScript::asSVMRegisters* regs, void* engine, std::int32_t type_id) noexcept;
+  void CastHandle(AngelScript::asSVMRegisters* regs, void* engine, const void* target_type) noexcept;
 
   // Enters another script function on the context's own call stack. This is the body of `asBC_CALL`,
   // which the interpreter writes out as a store of `programPointer`, a store of the two frame pointers
@@ -134,7 +139,10 @@ namespace base::asjit::runtime {
   // silently wrong. The id is re-read through the same table the interpreter reads, at the same moment
   // and under the same bounds check, which is what makes this agree with the interpreter about *which*
   // function it is calling and not merely about how the call is made.
-  void EnterScriptFunction(AngelScript::asSVMRegisters* regs, void* engine, int function_id) noexcept;
+  // Returns true when the callee ran to completion and popped its own frame, leaving `regs`
+  // describing the caller's resumed frame; false when execution still belongs to the callee and the
+  // caller must hand control back to the VM with a bare epilogue.
+  [[nodiscard]] bool EnterScriptFunction(AngelScript::asSVMRegisters* regs, void* engine, int function_id) noexcept;
 
   // Constructs a script object and enters its constructor. This is the `asOBJ_SCRIPT_OBJECT` branch of
   // `asBC_ALLOC`, and it is the call shape a third time: the allocation and the constructor's frame are
@@ -152,7 +160,8 @@ namespace base::asjit::runtime {
   // the instruction *after* the call, this one publishes the instruction itself, because the engine's
   // own handler advances the context's copy past the allocation before it builds the frame - and that
   // advanced value is what the frame records as the caller's resume point.
-  void AllocateScriptObject(AngelScript::asSVMRegisters* regs, void* engine, const void* type, int constructor_id) noexcept;
+  [[nodiscard]] bool AllocateScriptObject(AngelScript::asSVMRegisters* regs, void* engine, const void* type,
+                                          int constructor_id) noexcept;
 
   // Constructs a *value* type on the heap. This is the other half of `asBC_ALLOC`, and the two are
   // separate entry points because they share nothing after the allocator: a script object's
@@ -208,7 +217,9 @@ namespace base::asjit::runtime {
   //
   // `frame_offset` is the instruction's own variable word: the local that holds the function pointer,
   // named as a distance *below* the frame pointer, in the dwords the bytecode counts in.
-  [[nodiscard]] bool EnterFunctionPointer(AngelScript::asSVMRegisters* regs, std::int32_t frame_offset) noexcept;
+  // 0 = hand back to the interpreter at the instruction, 1 = callee frame is current (caller leaves
+  // through a bare epilogue), 2 = callee ran to completion natively and the caller can continue.
+  [[nodiscard]] int EnterFunctionPointer(AngelScript::asSVMRegisters* regs, std::int32_t frame_offset) noexcept;
 
   // The same entry for an interface method, which is the same call reached by a different route: the
   // interpreter's two handlers differ only in the routine they hand the resolved function to, and the
@@ -224,7 +235,7 @@ namespace base::asjit::runtime {
   // leaves the registers describing *this* frame and the context holding an exception, which the VM
   // checks for itself when the block's exit returns through `asBC_JitEntry`. So the exit is the same
   // bare epilogue, and the published `programPointer` is the instruction after the call in both cases.
-  void EnterInterfaceMethod(AngelScript::asSVMRegisters* regs, void* engine, int function_id) noexcept;
+  [[nodiscard]] bool EnterInterfaceMethod(AngelScript::asSVMRegisters* regs, void* engine, int function_id) noexcept;
 
   // Leaves the current script function, which is `asBC_RET`: the caller's state is restored from the
   // context's own call stack and the caller becomes current.

@@ -45,7 +45,7 @@ namespace base::asjit::test {
     // that these tests assemble the same code the compiler does. A test that picked its own registers
     // would keep passing if the compiler's plan changed, which is the one thing it is here to notice.
     [[nodiscard]] Emitter::Abi ProductionAbi() {
-      return {reg::kRegs, reg::kStackPointer, reg::kFramePointer};
+      return {reg::kRegs, reg::kStackPointer, reg::kFramePointer, reg::kValueRegister};
     }
 
     // The opcode's name as the engine spells it, for failure messages.

@@ -8,6 +8,7 @@
 #include <asmjit/x86.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace base::asjit {
 
@@ -62,11 +63,24 @@ namespace base::asjit {
     inline constexpr auto kStackPointer = asmjit::x86::r12;
     // Mirrors regs->stackFramePointer while inside a block.
     inline constexpr auto kFramePointer = asmjit::x86::r13;
+    // Mirrors regs->valueRegister while inside a block; synced at exits and around calls.
+    inline constexpr auto kValueRegister = asmjit::x86::r14;
   }
 
   // The SysV/MSVC x86-64 argument registers for asJITFunction, named for what they hold here.
   inline constexpr auto kArgRegs = asmjit::x86::rcx;
   inline constexpr auto kArgJitEntry = asmjit::x86::rdx;
+
+  // One frame variable held in a callee-saved native register for the whole compiled function. The
+  // register always holds the full 64 bits; 32-bit variables use its 32-bit view.
+  struct PromotedVar {
+    std::int32_t var = 0;
+    std::uint8_t width = 0;
+    asmjit::x86::Gp reg;
+    asmjit::x86::Vec vec;
+    bool is_xmm = false;
+    bool is_volatile = false;
+  };
 
   inline constexpr std::size_t kPtrSize = sizeof(void*);
   inline constexpr std::size_t kDwordSize = sizeof(AngelScript::asDWORD);

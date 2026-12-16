@@ -4,6 +4,7 @@
 
 #include "emitter.hpp"
 
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -153,44 +154,388 @@ namespace base::asjit {
     return asmjit::x86::byte_ptr(abi_.fp, VarDisp(var));
   }
 
-  asmjit::x86::Mem Emitter::ValueRegister32() const noexcept {
-    return asmjit::x86::dword_ptr(abi_.regs, static_cast<std::int32_t>(kOffValueRegister));
+  asmjit::x86::Gp Emitter::ValueRegister32() const noexcept {
+    return abi_.value.r32();
   }
 
-  asmjit::x86::Mem Emitter::ValueRegister64() const noexcept {
-    return asmjit::x86::qword_ptr(abi_.regs, static_cast<std::int32_t>(kOffValueRegister));
+  asmjit::x86::Gp Emitter::ValueRegister64() const noexcept {
+    return abi_.value;
+  }
+
+  const PromotedVar* Emitter::Promoted(std::int32_t var) const noexcept {
+    for (std::size_t i = 0; i < abi_.promoted_count; ++i) {
+      if (abi_.promoted[i].var == var)
+        return &abi_.promoted[i];
+    }
+    return nullptr;
+  }
+
+  bool Emitter::IsPromoted(std::int32_t var) const noexcept {
+    return Promoted(var) != nullptr;
+  }
+
+  asmjit::Operand Emitter::VarOp32(std::int32_t var) const noexcept {
+    if (const auto* promoted = Promoted(var))
+      return asmjit::Operand(promoted->reg.r32());
+    return asmjit::Operand(asmjit::x86::dword_ptr(abi_.fp, VarDisp(var)));
+  }
+
+  asmjit::Operand Emitter::VarOp64(std::int32_t var) const noexcept {
+    if (const auto* promoted = Promoted(var))
+      return asmjit::Operand(promoted->reg);
+    return asmjit::Operand(asmjit::x86::qword_ptr(abi_.fp, VarDisp(var)));
+  }
+
+  void Emitter::EmitBinary32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
+                             bool commutative) {
+    const auto* dst_promoted = Promoted(dst);
+    const bool dst_is_reg = dst_promoted != nullptr && !dst_promoted->is_xmm;
+    if (dst_is_reg && dst == lhs) {
+      a_.emit(inst_id, VarOp32(dst), VarOp32(rhs));
+      return;
+    }
+    if (dst_is_reg && commutative && dst == rhs) {
+      a_.emit(inst_id, VarOp32(dst), VarOp32(lhs));
+      return;
+    }
+    if (dst_is_reg && inst_id == asmjit::x86::Inst::kIdAdd) {
+      const auto* lhs_promoted = Promoted(lhs);
+      const auto* rhs_promoted = Promoted(rhs);
+      if (lhs_promoted != nullptr && !lhs_promoted->is_xmm && rhs_promoted != nullptr &&
+          !rhs_promoted->is_xmm) {
+        a_.lea(dst_promoted->reg.r32(), asmjit::x86::ptr(lhs_promoted->reg, rhs_promoted->reg));
+        return;
+      }
+    }
+    if (dst_is_reg && dst != rhs) {
+      a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), VarOp32(lhs));
+      a_.emit(inst_id, VarOp32(dst), VarOp32(rhs));
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(lhs));
+    a_.emit(inst_id, kScratch32, VarOp32(rhs));
+    a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+  }
+
+  void Emitter::EmitBinary64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
+                             bool commutative) {
+    const auto* dst_promoted = Promoted(dst);
+    const bool dst_is_reg = dst_promoted != nullptr && !dst_promoted->is_xmm;
+    if (dst_is_reg && dst == lhs) {
+      a_.emit(inst_id, VarOp64(dst), VarOp64(rhs));
+      return;
+    }
+    if (dst_is_reg && commutative && dst == rhs) {
+      a_.emit(inst_id, VarOp64(dst), VarOp64(lhs));
+      return;
+    }
+    if (dst_is_reg && inst_id == asmjit::x86::Inst::kIdAdd) {
+      const auto* lhs_promoted = Promoted(lhs);
+      const auto* rhs_promoted = Promoted(rhs);
+      if (lhs_promoted != nullptr && !lhs_promoted->is_xmm && rhs_promoted != nullptr &&
+          !rhs_promoted->is_xmm) {
+        a_.lea(dst_promoted->reg, asmjit::x86::ptr(lhs_promoted->reg, rhs_promoted->reg));
+        return;
+      }
+    }
+    if (dst_is_reg && dst != rhs) {
+      a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), VarOp64(lhs));
+      a_.emit(inst_id, VarOp64(dst), VarOp64(rhs));
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(lhs));
+    a_.emit(inst_id, kScratch64, VarOp64(rhs));
+    a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), kScratch64);
+  }
+
+  void Emitter::EmitShift32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count) {
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch2_32, VarOp32(count));
+    if (IsPromoted(dst)) {
+      if (dst != lhs)
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), VarOp32(lhs));
+      a_.emit(inst_id, VarOp32(dst), asmjit::x86::cl);
+      return;
+    }
+    if (dst == lhs) {
+      a_.emit(inst_id, VarOp32(dst), asmjit::x86::cl);
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(lhs));
+    a_.emit(inst_id, kScratch32, asmjit::x86::cl);
+    a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+  }
+
+  void Emitter::EmitShift64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count) {
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch2_32, VarOp32(count));
+    if (IsPromoted(dst)) {
+      if (dst != lhs)
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), VarOp64(lhs));
+      a_.emit(inst_id, VarOp64(dst), asmjit::x86::cl);
+      return;
+    }
+    if (dst == lhs) {
+      a_.emit(inst_id, VarOp64(dst), asmjit::x86::cl);
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(lhs));
+    a_.emit(inst_id, kScratch64, asmjit::x86::cl);
+    a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), kScratch64);
+  }
+
+  void Emitter::EmitShiftImmediate32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count) {
+    const auto imm = asmjit::Imm(count & 31);
+    if (IsPromoted(dst)) {
+      if (dst != lhs)
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), VarOp32(lhs));
+      a_.emit(inst_id, VarOp32(dst), imm);
+      return;
+    }
+    if (dst == lhs) {
+      a_.emit(inst_id, VarOp32(dst), imm);
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(lhs));
+    a_.emit(inst_id, kScratch32, imm);
+    a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+  }
+
+  void Emitter::EmitShiftImmediate64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t count) {
+    const auto imm = asmjit::Imm(count & 63);
+    if (IsPromoted(dst)) {
+      if (dst != lhs)
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), VarOp64(lhs));
+      a_.emit(inst_id, VarOp64(dst), imm);
+      return;
+    }
+    if (dst == lhs) {
+      a_.emit(inst_id, VarOp64(dst), imm);
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(lhs));
+    a_.emit(inst_id, kScratch64, imm);
+    a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), kScratch64);
+  }
+
+  void Emitter::EmitImmediateOp32(unsigned inst_id, std::int32_t dst, std::int32_t src, std::int32_t imm) {
+    if (const auto* dst_promoted = Promoted(dst); dst_promoted != nullptr && !dst_promoted->is_xmm) {
+      if (dst != src) {
+        const auto* src_promoted = Promoted(src);
+        if (src_promoted != nullptr && !src_promoted->is_xmm &&
+            (inst_id == asmjit::x86::Inst::kIdAdd ||
+             (inst_id == asmjit::x86::Inst::kIdSub && imm != std::numeric_limits<std::int32_t>::min()))) {
+          const auto disp = inst_id == asmjit::x86::Inst::kIdAdd ? imm : -imm;
+          a_.lea(dst_promoted->reg.r32(), asmjit::x86::ptr(src_promoted->reg, disp));
+          return;
+        }
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), VarOp32(src));
+      }
+      a_.emit(inst_id, VarOp32(dst), asmjit::Imm(imm));
+      return;
+    }
+    if (dst == src) {
+      a_.emit(inst_id, VarOp32(dst), asmjit::Imm(imm));
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(src));
+    a_.emit(inst_id, kScratch32, asmjit::Imm(imm));
+    a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+  }
+
+  void Emitter::EmitMultiplyImmediate32(std::int32_t dst, std::int32_t src, std::int32_t imm) {
+    if (imm == 0) {
+      StoreVarImm32(dst, 0);
+      return;
+    }
+    if (imm == 1) {
+      if (dst != src) {
+        if (IsXmmPromoted(dst) || IsXmmPromoted(src)) {
+          LoadVarBits32(src, kScratch64);
+          StoreVarBits32(dst, kScratch64);
+        } else if (IsPromoted(dst) || IsPromoted(src)) {
+          a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), VarOp32(src));
+        } else {
+          a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(src));
+          a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+        }
+      }
+      return;
+    }
+    if (imm == -1) {
+      if (IsPromoted(dst) && dst == src) {
+        a_.emit(asmjit::x86::Inst::kIdNeg, VarOp32(dst));
+        return;
+      }
+    }
+    if (imm > 0 && (imm & (imm - 1)) == 0) {
+      int shift = 0;
+      for (std::uint32_t v = static_cast<std::uint32_t>(imm); v > 1; v >>= 1)
+        ++shift;
+      EmitShiftImmediate32(asmjit::x86::Inst::kIdShl, dst, src, shift);
+      return;
+    }
+    if (IsPromoted(dst)) {
+      a_.emit(asmjit::x86::Inst::kIdImul, VarOp32(dst), VarOp32(src), asmjit::Imm(imm));
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdImul, kScratch32, VarOp32(src), asmjit::Imm(imm));
+    a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+  }
+
+  bool Emitter::IsXmmPromoted(std::int32_t var) const noexcept {
+    const auto* promoted = Promoted(var);
+    return promoted != nullptr && promoted->is_xmm;
+  }
+
+  asmjit::Operand Emitter::VarOpF32(std::int32_t var) const noexcept {
+    if (const auto* promoted = Promoted(var)) {
+      if (promoted->is_xmm)
+        return asmjit::Operand(promoted->vec);
+      assert(false);
+    }
+    return asmjit::Operand(asmjit::x86::dword_ptr(abi_.fp, VarDisp(var)));
+  }
+
+  asmjit::Operand Emitter::VarOpF64(std::int32_t var) const noexcept {
+    if (const auto* promoted = Promoted(var)) {
+      if (promoted->is_xmm)
+        return asmjit::Operand(promoted->vec);
+      assert(false);
+    }
+    return asmjit::Operand(asmjit::x86::qword_ptr(abi_.fp, VarDisp(var)));
+  }
+
+  void Emitter::LoadVarBits32(std::int32_t var, const asmjit::x86::Gp& dst) {
+    if (const auto* promoted = Promoted(var)) {
+      if (promoted->is_xmm)
+        a_.emit(asmjit::x86::Inst::kIdMovd, dst.r32(), promoted->vec);
+      else
+        a_.emit(asmjit::x86::Inst::kIdMov, dst.r32(), promoted->reg.r32());
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, dst.r32(), asmjit::x86::dword_ptr(abi_.fp, VarDisp(var)));
+  }
+
+  void Emitter::StoreVarBits32(std::int32_t var, const asmjit::x86::Gp& src) {
+    if (const auto* promoted = Promoted(var)) {
+      if (promoted->is_xmm)
+        a_.emit(asmjit::x86::Inst::kIdMovd, promoted->vec, src.r32());
+      else
+        a_.emit(asmjit::x86::Inst::kIdMov, promoted->reg.r32(), src.r32());
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::dword_ptr(abi_.fp, VarDisp(var)), src.r32());
+  }
+
+  void Emitter::LoadVarBits64(std::int32_t var, const asmjit::x86::Gp& dst) {
+    if (const auto* promoted = Promoted(var)) {
+      if (promoted->is_xmm)
+        a_.emit(asmjit::x86::Inst::kIdMovq, dst, promoted->vec);
+      else
+        a_.emit(asmjit::x86::Inst::kIdMov, dst, promoted->reg);
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, dst, asmjit::x86::qword_ptr(abi_.fp, VarDisp(var)));
+  }
+
+  void Emitter::StoreVarBits64(std::int32_t var, const asmjit::x86::Gp& src) {
+    if (const auto* promoted = Promoted(var)) {
+      if (promoted->is_xmm)
+        a_.emit(asmjit::x86::Inst::kIdMovq, promoted->vec, src);
+      else
+        a_.emit(asmjit::x86::Inst::kIdMov, promoted->reg, src);
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::qword_ptr(abi_.fp, VarDisp(var)), src);
+  }
+
+  void Emitter::StoreVarImm32(std::int32_t var, std::uint32_t imm) {
+    if (const auto* promoted = Promoted(var)) {
+      if (promoted->is_xmm) {
+        a_.mov(kScratch32, asmjit::Imm(imm));
+        a_.emit(asmjit::x86::Inst::kIdMovd, promoted->vec, kScratch32);
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdMov, promoted->reg.r32(), asmjit::Imm(imm));
+      }
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::dword_ptr(abi_.fp, VarDisp(var)), asmjit::Imm(imm));
+  }
+
+  void Emitter::StoreVarImm64(std::int32_t var, std::uint64_t imm) {
+    if (const auto* promoted = Promoted(var)) {
+      if (promoted->is_xmm) {
+        a_.mov(kScratch64, asmjit::Imm(imm));
+        a_.emit(asmjit::x86::Inst::kIdMovq, promoted->vec, kScratch64);
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdMov, promoted->reg, asmjit::Imm(imm));
+      }
+      return;
+    }
+    a_.mov(kScratch64, asmjit::Imm(imm));
+    a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::qword_ptr(abi_.fp, VarDisp(var)), kScratch64);
+  }
+
+  void Emitter::EmitFloatBinary32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
+                                  bool commutative) {
+    const bool dst_is_xmm = IsXmmPromoted(dst);
+    if (dst_is_xmm && dst == lhs) {
+      a_.emit(inst_id, VarOpF32(dst), VarOpF32(rhs));
+      return;
+    }
+    if (dst_is_xmm && commutative && dst == rhs) {
+      a_.emit(inst_id, VarOpF32(dst), VarOpF32(lhs));
+      return;
+    }
+    if (dst_is_xmm && dst != rhs) {
+      a_.emit(asmjit::x86::Inst::kIdMovss, VarOpF32(dst), VarOpF32(lhs));
+      a_.emit(inst_id, VarOpF32(dst), VarOpF32(rhs));
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, VarOpF32(lhs));
+    a_.emit(inst_id, asmjit::x86::xmm0, VarOpF32(rhs));
+    a_.emit(asmjit::x86::Inst::kIdMovss, VarOpF32(dst), asmjit::x86::xmm0);
+  }
+
+  void Emitter::EmitFloatBinary64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
+                                  bool commutative) {
+    const bool dst_is_xmm = IsXmmPromoted(dst);
+    if (dst_is_xmm && dst == lhs) {
+      a_.emit(inst_id, VarOpF64(dst), VarOpF64(rhs));
+      return;
+    }
+    if (dst_is_xmm && commutative && dst == rhs) {
+      a_.emit(inst_id, VarOpF64(dst), VarOpF64(lhs));
+      return;
+    }
+    if (dst_is_xmm && dst != rhs) {
+      a_.emit(asmjit::x86::Inst::kIdMovsd, VarOpF64(dst), VarOpF64(lhs));
+      a_.emit(inst_id, VarOpF64(dst), VarOpF64(rhs));
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm0, VarOpF64(lhs));
+    a_.emit(inst_id, asmjit::x86::xmm0, VarOpF64(rhs));
+    a_.emit(asmjit::x86::Inst::kIdMovsd, VarOpF64(dst), asmjit::x86::xmm0);
   }
 
   void Emitter::EmitCompareToValueRegister(const asmjit::x86::Gp& lhs, const asmjit::Operand& rhs, bool is_signed) {
-    // The interpreter's comparisons do not produce a carry or a flags word - they produce -1, 0 or 1
-    // in the value register, and the conditional jumps that follow test exactly that. So the three
-    // outcomes are materialised here rather than left as flags: the two setcc results are the "-1" and
-    // the "+1", and neither being set is the zero.
-    //
-    // Through the instruction-id form rather than the typed one. asmjit's typed `cmp` overloads are
-    // (Gp, Gp), (Gp, Mem), (Mem, Gp) and (Mem, Imm) - there is no single one that covers both a
-    // compared variable and a compared constant, and the instruction-id form picks the encoding from
-    // the operands exactly as those do.
+    // The interpreter's comparisons produce -1, 0 or 1 in the value register. Two setcc results are
+    // subtracted as bytes so the value's sign bit is already the right one; movsx widens it in one
+    // instruction and leaves the flags describing the stored value.
     static_cast<void>(a_.emit(asmjit::x86::Inst::kIdCmp, lhs, rhs));
 
     if (is_signed) {
       a_.setg(asmjit::x86::cl);
-      a_.setl(asmjit::x86::al);
+      a_.setl(abi_.value.r8());
     } else {
       a_.seta(asmjit::x86::cl);
-      a_.setb(asmjit::x86::al);
+      a_.setb(abi_.value.r8());
     }
 
-    // Both `movzx`s have to come after both `setcc`s: each setcc writes only a byte, and reading one
-    // back before the other is written would fold whatever the previous use of the register left.
-    a_.movzx(kScratch2_32, asmjit::x86::cl);
-    a_.movzx(kScratch32, asmjit::x86::al);
-    a_.sub(kScratch2_32, kScratch32);
-
-    a_.mov(ValueRegister32(), kScratch2_32);
+    a_.sub(asmjit::x86::cl, abi_.value.r8());
+    a_.movsx(ValueRegister32(), asmjit::x86::cl);
   }
 
-  void Emitter::EmitFloatCompareToValueRegister(const asmjit::x86::Mem& lhs, const asmjit::x86::Vec& rhs, bool is_double) {
+  void Emitter::EmitFloatCompareToValueRegister(const asmjit::Operand& lhs, const asmjit::x86::Vec& rhs, bool is_double) {
     // The interpreter compares floats with `<` rather than by subtracting, so that infinities order
     // correctly - and so that an unordered comparison (a NaN on either side) falls through to the
     // "+1" branch rather than reading as equal. `cmpps`/`cmpsd` reproduce both properties: the
@@ -203,12 +548,12 @@ namespace base::asjit {
     //
     // which is -1 when less, 0 when equal, 1 when greater, and 1 when unordered.
     if (is_double) {
-      a_.movsd(asmjit::x86::xmm0, lhs);
+      a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm0, lhs);
       a_.movaps(asmjit::x86::xmm2, asmjit::x86::xmm0);
       a_.cmpsd(asmjit::x86::xmm2, rhs, 0); // ordered equal
       a_.cmpsd(asmjit::x86::xmm0, rhs, 1); // ordered less-than
     } else {
-      a_.movss(asmjit::x86::xmm0, lhs);
+      a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, lhs);
       a_.movaps(asmjit::x86::xmm2, asmjit::x86::xmm0);
       a_.cmpss(asmjit::x86::xmm2, rhs, 0);
       a_.cmpss(asmjit::x86::xmm0, rhs, 1);
@@ -366,15 +711,27 @@ namespace base::asjit {
       return Outcome::Translated;
 
     case AngelScript::asBC_PshV4:
-      a_.mov(kScratch32, Var32(ins.var0()));
       a_.sub(abi_.sp, static_cast<std::int32_t>(kDwordSize));
-      a_.mov(asmjit::x86::dword_ptr(abi_.sp), kScratch32);
+      if (IsXmmPromoted(ins.var0())) {
+        a_.emit(asmjit::x86::Inst::kIdMovd, asmjit::x86::dword_ptr(abi_.sp), Promoted(ins.var0())->vec);
+      } else if (IsPromoted(ins.var0())) {
+        a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::dword_ptr(abi_.sp), VarOp32(ins.var0()));
+      } else {
+        a_.mov(kScratch32, Var32(ins.var0()));
+        a_.mov(asmjit::x86::dword_ptr(abi_.sp), kScratch32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_PshV8:
-      a_.mov(kScratch64, Var64(ins.var0()));
       a_.sub(abi_.sp, static_cast<std::int32_t>(2 * kDwordSize));
-      a_.mov(asmjit::x86::qword_ptr(abi_.sp), kScratch64);
+      if (IsXmmPromoted(ins.var0())) {
+        a_.emit(asmjit::x86::Inst::kIdMovq, asmjit::x86::qword_ptr(abi_.sp), Promoted(ins.var0())->vec);
+      } else if (IsPromoted(ins.var0())) {
+        a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::qword_ptr(abi_.sp), VarOp64(ins.var0()));
+      } else {
+        a_.mov(kScratch64, Var64(ins.var0()));
+        a_.mov(asmjit::x86::qword_ptr(abi_.sp), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_PshC4:
@@ -395,9 +752,15 @@ namespace base::asjit {
       return Outcome::Translated;
 
     case AngelScript::asBC_PshVPtr:
-      a_.mov(kScratch64, Var64(ins.var0()));
       a_.sub(abi_.sp, static_cast<std::int32_t>(kPtrSize));
-      a_.mov(asmjit::x86::qword_ptr(abi_.sp), kScratch64);
+      if (IsXmmPromoted(ins.var0())) {
+        a_.emit(asmjit::x86::Inst::kIdMovq, asmjit::x86::qword_ptr(abi_.sp), Promoted(ins.var0())->vec);
+      } else if (IsPromoted(ins.var0())) {
+        a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::qword_ptr(abi_.sp), VarOp64(ins.var0()));
+      } else {
+        a_.mov(kScratch64, Var64(ins.var0()));
+        a_.mov(asmjit::x86::qword_ptr(abi_.sp), kScratch64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_PSF:
@@ -445,14 +808,22 @@ namespace base::asjit {
 
     case AngelScript::asBC_CpyVtoG4:
       a_.mov(kScratch64, AddressImm(ins.pointer()));
-      a_.mov(kScratch2_32, Var32(ins.var0()));
-      a_.mov(asmjit::x86::dword_ptr(kScratch64), kScratch2_32);
+      if (const auto* promoted = Promoted(ins.var0()); promoted != nullptr && !promoted->is_xmm) {
+        a_.mov(asmjit::x86::dword_ptr(kScratch64), promoted->reg.r32());
+      } else {
+        LoadVarBits32(ins.var0(), kScratch2_64);
+        a_.mov(asmjit::x86::dword_ptr(kScratch64), kScratch2_32);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyGtoV4:
       a_.mov(kScratch64, AddressImm(ins.pointer()));
-      a_.mov(kScratch2_32, asmjit::x86::dword_ptr(kScratch64));
-      a_.mov(Var32(ins.var0()), kScratch2_32);
+      if (const auto* promoted = Promoted(ins.var0()); promoted != nullptr && !promoted->is_xmm) {
+        a_.mov(promoted->reg.r32(), asmjit::x86::dword_ptr(kScratch64));
+      } else {
+        a_.mov(kScratch2_32, asmjit::x86::dword_ptr(kScratch64));
+        StoreVarBits32(ins.var0(), kScratch2_64);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_LDG:
@@ -469,8 +840,12 @@ namespace base::asjit {
     case AngelScript::asBC_LdGRdR4:
       a_.mov(kScratch64, AddressImm(ins.pointer()));
       a_.mov(ValueRegister64(), kScratch64);
-      a_.mov(kScratch2_32, asmjit::x86::dword_ptr(kScratch64));
-      a_.mov(Var32(ins.var0()), kScratch2_32);
+      if (const auto* promoted = Promoted(ins.var0()); promoted != nullptr && !promoted->is_xmm) {
+        a_.mov(promoted->reg.r32(), asmjit::x86::dword_ptr(kScratch64));
+      } else {
+        a_.mov(kScratch2_32, asmjit::x86::dword_ptr(kScratch64));
+        StoreVarBits32(ins.var0(), kScratch2_64);
+      }
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
@@ -479,46 +854,55 @@ namespace base::asjit {
     case AngelScript::asBC_SetV4:
     case AngelScript::asBC_SetV1:
     case AngelScript::asBC_SetV2:
-      a_.mov(Var32(ins.var0()), ins.dword());
+      StoreVarImm32(ins.var0(), ins.dword());
       return Outcome::Translated;
 
     case AngelScript::asBC_SetV8:
-      a_.mov(kScratch64, ins.qword());
-      a_.mov(Var64(ins.var0()), kScratch64);
+      StoreVarImm64(ins.var0(), ins.qword());
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyVtoV4:
       if (ins.var0() != ins.var1()) {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.mov(Var32(ins.var0()), kScratch32);
+        if (IsXmmPromoted(ins.var0()) || IsXmmPromoted(ins.var1())) {
+          LoadVarBits32(ins.var1(), kScratch64);
+          StoreVarBits32(ins.var0(), kScratch64);
+        } else if (IsPromoted(ins.var0()) || IsPromoted(ins.var1())) {
+          a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(ins.var0()), VarOp32(ins.var1()));
+        } else {
+          a_.mov(kScratch32, Var32(ins.var1()));
+          a_.mov(Var32(ins.var0()), kScratch32);
+        }
       }
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyVtoV8:
       if (ins.var0() != ins.var1()) {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.mov(Var64(ins.var0()), kScratch64);
+        if (IsXmmPromoted(ins.var0()) || IsXmmPromoted(ins.var1())) {
+          LoadVarBits64(ins.var1(), kScratch64);
+          StoreVarBits64(ins.var0(), kScratch64);
+        } else if (IsPromoted(ins.var0()) || IsPromoted(ins.var1())) {
+          a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(ins.var0()), VarOp64(ins.var1()));
+        } else {
+          a_.mov(kScratch64, Var64(ins.var1()));
+          a_.mov(Var64(ins.var0()), kScratch64);
+        }
       }
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyVtoR4:
-      a_.mov(kScratch32, Var32(ins.var0()));
-      a_.mov(ValueRegister32(), kScratch32);
+      LoadVarBits32(ins.var0(), ValueRegister64());
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyVtoR8:
-      a_.mov(kScratch64, Var64(ins.var0()));
-      a_.mov(ValueRegister64(), kScratch64);
+      LoadVarBits64(ins.var0(), ValueRegister64());
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyRtoV4:
-      a_.mov(kScratch32, ValueRegister32());
-      a_.mov(Var32(ins.var0()), kScratch32);
+      StoreVarBits32(ins.var0(), ValueRegister64());
       return Outcome::Translated;
 
     case AngelScript::asBC_CpyRtoV8:
-      a_.mov(kScratch64, ValueRegister64());
-      a_.mov(Var64(ins.var0()), kScratch64);
+      StoreVarBits64(ins.var0(), ValueRegister64());
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
@@ -542,23 +926,19 @@ namespace base::asjit {
       // Tests the low *dword*, then clears all eight bytes of the register.
       a_.cmp(ValueRegister32(), 0);
       a_.sete(asmjit::x86::al);
-      a_.movzx(kScratch32, asmjit::x86::al);
-      a_.mov(ValueRegister64(), kScratch64);
+      a_.movzx(ValueRegister32(), asmjit::x86::al);
       return Outcome::Translated;
 
     case AngelScript::asBC_TNZ:
       a_.cmp(ValueRegister32(), 0);
       a_.setne(asmjit::x86::al);
-      a_.movzx(kScratch32, asmjit::x86::al);
-      a_.mov(ValueRegister64(), kScratch64);
+      a_.movzx(ValueRegister32(), asmjit::x86::al);
       return Outcome::Translated;
 
     case AngelScript::asBC_TS:
     case AngelScript::asBC_TNS:
     case AngelScript::asBC_TP:
     case AngelScript::asBC_TNP: {
-      // The same test-and-set shape as TZ, with the comparison swapped, and the same full-width
-      // write afterwards.
       a_.cmp(ValueRegister32(), 0);
       switch (ins.opcode()) {
       case AngelScript::asBC_TS:
@@ -574,149 +954,99 @@ namespace base::asjit {
         a_.setle(asmjit::x86::al);
         break;
       }
-      a_.movzx(kScratch32, asmjit::x86::al);
-      a_.mov(ValueRegister64(), kScratch64);
+      a_.movzx(ValueRegister32(), asmjit::x86::al);
       return Outcome::Translated;
     }
 
     case AngelScript::asBC_ClrHi:
       // Clears the three bytes above the low one, leaving the upper half of the register alone -
       // unlike TZ, which clears the whole thing.
-      a_.movzx(kScratch32, asmjit::x86::byte_ptr(abi_.regs, static_cast<std::int32_t>(kOffValueRegister)));
-      a_.mov(ValueRegister32(), kScratch32);
+      a_.mov(kScratch64, asmjit::Imm(0xFFFFFFFF000000FFull));
+      a_.and_(ValueRegister64(), kScratch64);
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
       // Negate, increment, decrement
       // ----------------------------------------------------------------------
     case AngelScript::asBC_NEGi:
-      a_.neg(Var32(ins.var0()));
+      a_.emit(asmjit::x86::Inst::kIdNeg, VarOp32(ins.var0()));
       return Outcome::Translated;
 
     case AngelScript::asBC_NEGf:
       // A float negation is a flip of the sign bit, which is exact for zero and for NaN - where an
       // arithmetic negation could quiet a signalling NaN or lose the sign of a zero.
-      a_.btc(Var32(ins.var0()), 31);
+      if (IsXmmPromoted(ins.var0())) {
+        a_.mov(kScratch32, asmjit::Imm(0x80000000u));
+        a_.movd(asmjit::x86::xmm1, kScratch32);
+        a_.pxor(Promoted(ins.var0())->vec, asmjit::x86::xmm1);
+      } else {
+        a_.btc(Var32(ins.var0()), 31);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_NEGd:
-      a_.btc(Var64(ins.var0()), 63);
+      if (IsXmmPromoted(ins.var0())) {
+        a_.mov(kScratch64, asmjit::Imm(0x8000000000000000ull));
+        a_.movq(asmjit::x86::xmm1, kScratch64);
+        a_.pxor(Promoted(ins.var0())->vec, asmjit::x86::xmm1);
+      } else {
+        a_.btc(Var64(ins.var0()), 63);
+      }
       return Outcome::Translated;
 
     case AngelScript::asBC_IncVi:
-      a_.add(Var32(ins.var0()), 1);
+      a_.emit(asmjit::x86::Inst::kIdAdd, VarOp32(ins.var0()), asmjit::Imm(1));
       return Outcome::Translated;
 
     case AngelScript::asBC_DecVi:
-      a_.sub(Var32(ins.var0()), 1);
+      a_.emit(asmjit::x86::Inst::kIdSub, VarOp32(ins.var0()), asmjit::Imm(1));
       return Outcome::Translated;
 
     case AngelScript::asBC_BNOT:
-      a_.not_(Var32(ins.var0()));
+      a_.emit(asmjit::x86::Inst::kIdNot, VarOp32(ins.var0()));
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
       // Bitwise
       // ----------------------------------------------------------------------
     case AngelScript::asBC_BAND:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch32, Var32(ins.var2()));
-        a_.and_(Var32(ins.var0()), kScratch32);
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.and_(kScratch32, Var32(ins.var2()));
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitBinary32(asmjit::x86::Inst::kIdAnd, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_BOR:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch32, Var32(ins.var2()));
-        a_.or_(Var32(ins.var0()), kScratch32);
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.or_(kScratch32, Var32(ins.var2()));
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitBinary32(asmjit::x86::Inst::kIdOr, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_BXOR:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch32, Var32(ins.var2()));
-        a_.xor_(Var32(ins.var0()), kScratch32);
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.xor_(kScratch32, Var32(ins.var2()));
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitBinary32(asmjit::x86::Inst::kIdXor, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_BSLL:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch2_32, Var32(ins.var2()));
-        a_.shl(Var32(ins.var0()), asmjit::x86::cl);
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.mov(kScratch2_32, Var32(ins.var2()));
-        a_.shl(kScratch32, asmjit::x86::cl);
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitShift32(asmjit::x86::Inst::kIdShl, ins.var0(), ins.var1(), ins.var2());
       return Outcome::Translated;
 
     case AngelScript::asBC_BSRL:
       // The operand is an unsigned `asDWORD` in the interpreter, so this is a logical shift.
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch2_32, Var32(ins.var2()));
-        a_.shr(Var32(ins.var0()), asmjit::x86::cl);
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.mov(kScratch2_32, Var32(ins.var2()));
-        a_.shr(kScratch32, asmjit::x86::cl);
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitShift32(asmjit::x86::Inst::kIdShr, ins.var0(), ins.var1(), ins.var2());
       return Outcome::Translated;
 
     case AngelScript::asBC_BSRA:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch2_32, Var32(ins.var2()));
-        a_.sar(Var32(ins.var0()), asmjit::x86::cl);
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.mov(kScratch2_32, Var32(ins.var2()));
-        a_.sar(kScratch32, asmjit::x86::cl);
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitShift32(asmjit::x86::Inst::kIdSar, ins.var0(), ins.var1(), ins.var2());
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
       // Integer arithmetic
       // ----------------------------------------------------------------------
     case AngelScript::asBC_ADDi:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch32, Var32(ins.var2()));
-        a_.add(Var32(ins.var0()), kScratch32);
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.add(kScratch32, Var32(ins.var2()));
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitBinary32(asmjit::x86::Inst::kIdAdd, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_SUBi:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch32, Var32(ins.var2()));
-        a_.sub(Var32(ins.var0()), kScratch32);
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.sub(kScratch32, Var32(ins.var2()));
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitBinary32(asmjit::x86::Inst::kIdSub, ins.var0(), ins.var1(), ins.var2(), false);
       return Outcome::Translated;
 
     case AngelScript::asBC_MULi:
-      a_.mov(kScratch32, Var32(ins.var1()));
-      a_.imul(kScratch32, Var32(ins.var2()));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      EmitBinary32(asmjit::x86::Inst::kIdImul, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
@@ -745,40 +1075,38 @@ namespace base::asjit {
       const bool wide = ins.opcode() == AngelScript::asBC_DIVi64 || ins.opcode() == AngelScript::asBC_MODi64;
       const bool remainder = ins.opcode() == AngelScript::asBC_MODi || ins.opcode() == AngelScript::asBC_MODi64;
 
-      const auto divisor = wide ? Var64(ins.var2()) : Var32(ins.var2());
-      const auto dividend = wide ? Var64(ins.var1()) : Var32(ins.var1());
-      const auto quotient = wide ? Var64(ins.var0()) : Var32(ins.var0());
+      const asmjit::Operand divisor = wide ? VarOp64(ins.var2()) : VarOp32(ins.var2());
+      const asmjit::Operand dividend = wide ? VarOp64(ins.var1()) : VarOp32(ins.var1());
 
-      EmitNullGuard(divisor, out_fault);
+      if (const auto* promoted = Promoted(ins.var2()))
+        EmitNullGuard(promoted->reg, out_fault);
+      else
+        EmitNullGuard(wide ? Var64(ins.var2()) : Var32(ins.var2()), out_fault);
 
       // -1 is the only divisor with a value it cannot divide, and only one dividend reaches it.
       asmjit::Label divide = a_.new_label();
-      a_.cmp(divisor, -1);
+      a_.emit(asmjit::x86::Inst::kIdCmp, divisor, asmjit::Imm(-1));
       a_.jne(divide);
-      if (wide)
-        a_.cmp(dividend, asmjit::Imm(std::numeric_limits<std::int64_t>::min()));
-      else
-        a_.cmp(dividend, asmjit::Imm(static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::min())));
+      if (wide) {
+        a_.mov(kScratch2_64, asmjit::Imm(std::numeric_limits<std::int64_t>::min()));
+        a_.emit(asmjit::x86::Inst::kIdCmp, dividend, kScratch2_64);
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdCmp, dividend,
+                asmjit::Imm(static_cast<std::int64_t>(std::numeric_limits<std::int32_t>::min())));
+      }
       a_.je(*out_fault);
       a_.bind(divide);
 
-      // `idiv` divides the double-width value in rdx:rax, so the dividend has to be sign-extended into
-      // that pair first - `cqo` for the wide form, `cdq` for the narrow one. Writing it any other way
-      // leaves the high half holding whatever the last translation left there, and the quotient of
-      // every division in the function is wrong by a multiple of 2^32 that looks like noise.
-      //
-      // The narrow form loads the 32-bit register rather than the 64-bit one even though `cdq` reads
-      // eax either way: `mov rax, dword_ptr` is a width mismatch asmjit resolves in the register's
-      // favour, which turns a four-byte read into an eight-byte one.
-      a_.mov(wide ? kScratch64 : kScratch32, dividend);
       if (wide) {
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, dividend);
         a_.cqo();
-        a_.idiv(divisor);
-        a_.mov(quotient, remainder ? asmjit::x86::rdx : kScratch64);
+        a_.emit(asmjit::x86::Inst::kIdIdiv, divisor);
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(ins.var0()), remainder ? asmjit::x86::rdx : kScratch64);
       } else {
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, dividend);
         a_.cdq();
-        a_.idiv(divisor);
-        a_.mov(quotient, remainder ? asmjit::x86::edx : kScratch32);
+        a_.emit(asmjit::x86::Inst::kIdIdiv, divisor);
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(ins.var0()), remainder ? asmjit::x86::edx : kScratch32);
       }
       return Outcome::TranslatedWithFaultRoute;
     }
@@ -787,95 +1115,68 @@ namespace base::asjit {
     case AngelScript::asBC_MODu:
     case AngelScript::asBC_DIVu64:
     case AngelScript::asBC_MODu64: {
-      // The unsigned forms have no overflow case - every bit pattern has a quotient - so only the zero
-      // divisor can fail. The interpreter's `-1` check is absent here for the same reason.
       const bool wide = ins.opcode() == AngelScript::asBC_DIVu64 || ins.opcode() == AngelScript::asBC_MODu64;
       const bool remainder = ins.opcode() == AngelScript::asBC_MODu || ins.opcode() == AngelScript::asBC_MODu64;
 
-      const auto divisor = wide ? Var64(ins.var2()) : Var32(ins.var2());
-      const auto dividend = wide ? Var64(ins.var1()) : Var32(ins.var1());
-      const auto quotient = wide ? Var64(ins.var0()) : Var32(ins.var0());
+      const asmjit::Operand divisor = wide ? VarOp64(ins.var2()) : VarOp32(ins.var2());
+      const asmjit::Operand dividend = wide ? VarOp64(ins.var1()) : VarOp32(ins.var1());
 
-      EmitNullGuard(divisor, out_fault);
+      if (const auto* promoted = Promoted(ins.var2()))
+        EmitNullGuard(promoted->reg, out_fault);
+      else
+        EmitNullGuard(wide ? Var64(ins.var2()) : Var32(ins.var2()), out_fault);
 
-      // `div` takes the high half of the dividend from rdx, so it is cleared rather than sign-extended
-      // - `cqo` here would make every dividend above 2^31 a negative number of the double width. The
-      // load is 32-bit for the narrow form, same as above.
-      a_.mov(wide ? kScratch64 : kScratch32, dividend);
-      a_.xor_(asmjit::x86::edx, asmjit::x86::edx);
-      a_.div(divisor);
-      a_.mov(quotient, remainder ? (wide ? asmjit::x86::rdx : asmjit::x86::edx) : (wide ? kScratch64 : kScratch32));
+      if (wide) {
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, dividend);
+        a_.xor_(asmjit::x86::edx, asmjit::x86::edx);
+        a_.emit(asmjit::x86::Inst::kIdDiv, divisor);
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(ins.var0()), remainder ? asmjit::x86::rdx : kScratch64);
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, dividend);
+        a_.xor_(asmjit::x86::edx, asmjit::x86::edx);
+        a_.emit(asmjit::x86::Inst::kIdDiv, divisor);
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(ins.var0()), remainder ? asmjit::x86::edx : kScratch32);
+      }
       return Outcome::TranslatedWithFaultRoute;
     }
 
     case AngelScript::asBC_ADDIi:
-      if (ins.var0() == ins.var1()) {
-        a_.add(Var32(ins.var0()), ins.integerAfterWords());
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.add(kScratch32, ins.integerAfterWords());
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitImmediateOp32(asmjit::x86::Inst::kIdAdd, ins.var0(), ins.var1(), ins.integerAfterWords());
       return Outcome::Translated;
 
     case AngelScript::asBC_SUBIi:
-      if (ins.var0() == ins.var1()) {
-        a_.sub(Var32(ins.var0()), ins.integerAfterWords());
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.sub(kScratch32, ins.integerAfterWords());
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitImmediateOp32(asmjit::x86::Inst::kIdSub, ins.var0(), ins.var1(), ins.integerAfterWords());
       return Outcome::Translated;
 
     case AngelScript::asBC_MULIi:
-      if (ins.var0() == ins.var1()) {
-        a_.imul(kScratch32, Var32(ins.var0()), ins.integerAfterWords());
-        a_.mov(Var32(ins.var0()), kScratch32);
-      } else {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.imul(kScratch32, ins.integerAfterWords());
-        a_.mov(Var32(ins.var0()), kScratch32);
-      }
+      EmitMultiplyImmediate32(ins.var0(), ins.var1(), ins.integerAfterWords());
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
       // Floating point arithmetic
       // ----------------------------------------------------------------------
     case AngelScript::asBC_ADDf:
-      a_.movss(asmjit::x86::xmm0, Var32(ins.var1()));
-      a_.addss(asmjit::x86::xmm0, Var32(ins.var2()));
-      a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
+      EmitFloatBinary32(asmjit::x86::Inst::kIdAddss, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_SUBf:
-      a_.movss(asmjit::x86::xmm0, Var32(ins.var1()));
-      a_.subss(asmjit::x86::xmm0, Var32(ins.var2()));
-      a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
+      EmitFloatBinary32(asmjit::x86::Inst::kIdSubss, ins.var0(), ins.var1(), ins.var2(), false);
       return Outcome::Translated;
 
     case AngelScript::asBC_MULf:
-      a_.movss(asmjit::x86::xmm0, Var32(ins.var1()));
-      a_.mulss(asmjit::x86::xmm0, Var32(ins.var2()));
-      a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
+      EmitFloatBinary32(asmjit::x86::Inst::kIdMulss, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_ADDd:
-      a_.movsd(asmjit::x86::xmm0, Var64(ins.var1()));
-      a_.addsd(asmjit::x86::xmm0, Var64(ins.var2()));
-      a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
+      EmitFloatBinary64(asmjit::x86::Inst::kIdAddsd, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_SUBd:
-      a_.movsd(asmjit::x86::xmm0, Var64(ins.var1()));
-      a_.subsd(asmjit::x86::xmm0, Var64(ins.var2()));
-      a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
+      EmitFloatBinary64(asmjit::x86::Inst::kIdSubsd, ins.var0(), ins.var1(), ins.var2(), false);
       return Outcome::Translated;
 
     case AngelScript::asBC_MULd:
-      a_.movsd(asmjit::x86::xmm0, Var64(ins.var1()));
-      a_.mulsd(asmjit::x86::xmm0, Var64(ins.var2()));
-      a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
+      EmitFloatBinary64(asmjit::x86::Inst::kIdMulsd, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
       // The floating point divisions and remainders. Only a zero divisor can fail, but "zero" here is
@@ -901,51 +1202,43 @@ namespace base::asjit {
       const bool wide = ins.opcode() == AngelScript::asBC_DIVd || ins.opcode() == AngelScript::asBC_MODd;
       const bool remainder = ins.opcode() == AngelScript::asBC_MODf || ins.opcode() == AngelScript::asBC_MODd;
 
-      const auto divisor = wide ? Var64(ins.var2()) : Var32(ins.var2());
-      const auto dividend = wide ? Var64(ins.var1()) : Var32(ins.var1());
-      const auto quotient = wide ? Var64(ins.var0()) : Var32(ins.var0());
+      const asmjit::Operand divisor = wide ? VarOpF64(ins.var2()) : VarOpF32(ins.var2());
+      const asmjit::Operand dividend = wide ? VarOpF64(ins.var1()) : VarOpF32(ins.var1());
+      const asmjit::Operand quotient = wide ? VarOpF64(ins.var0()) : VarOpF32(ins.var0());
 
       *out_fault = a_.new_label();
       asmjit::Label ordered = a_.new_label();
       if (wide) {
         a_.xorpd(asmjit::x86::xmm1, asmjit::x86::xmm1);
-        a_.ucomisd(asmjit::x86::xmm1, divisor);
+        a_.emit(asmjit::x86::Inst::kIdUcomisd, asmjit::x86::xmm1, divisor);
       } else {
         a_.xorps(asmjit::x86::xmm1, asmjit::x86::xmm1);
-        a_.ucomiss(asmjit::x86::xmm1, divisor);
+        a_.emit(asmjit::x86::Inst::kIdUcomiss, asmjit::x86::xmm1, divisor);
       }
-      // The zero is on the *left* so that the comparison is "zero ? divisor" rather than "divisor ?
-      // zero" - `ucomiss` is not symmetric, and it is the left operand's NaNs that produce the
-      // unordered result. A NaN divisor has to reach `ordered`, which is exactly what the interpreter's
-      // `divider == 0` says by being false.
       a_.jp(ordered);
       a_.je(*out_fault);
       a_.bind(ordered);
 
       if (wide) {
-        a_.movsd(asmjit::x86::xmm0, dividend);
+        a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm0, dividend);
         if (remainder) {
-          a_.movsd(asmjit::x86::xmm1, divisor);
-          a_.sub(asmjit::x86::rsp, 32);
+          a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm1, divisor);
           a_.mov(kScratch64, asmjit::Imm(reinterpret_cast<std::uint64_t>(static_cast<double (*)(double, double)>(&std::fmod))));
           a_.call(kScratch64);
-          a_.add(asmjit::x86::rsp, 32);
         } else {
-          a_.divsd(asmjit::x86::xmm0, divisor);
+          a_.emit(asmjit::x86::Inst::kIdDivsd, asmjit::x86::xmm0, divisor);
         }
-        a_.movsd(quotient, asmjit::x86::xmm0);
+        a_.emit(asmjit::x86::Inst::kIdMovsd, quotient, asmjit::x86::xmm0);
       } else {
-        a_.movss(asmjit::x86::xmm0, dividend);
+        a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, dividend);
         if (remainder) {
-          a_.movss(asmjit::x86::xmm1, divisor);
-          a_.sub(asmjit::x86::rsp, 32);
+          a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm1, divisor);
           a_.mov(kScratch64, asmjit::Imm(reinterpret_cast<std::uint64_t>(static_cast<float (*)(float, float)>(&std::fmodf))));
           a_.call(kScratch64);
-          a_.add(asmjit::x86::rsp, 32);
         } else {
-          a_.divss(asmjit::x86::xmm0, divisor);
+          a_.emit(asmjit::x86::Inst::kIdDivss, asmjit::x86::xmm0, divisor);
         }
-        a_.movss(quotient, asmjit::x86::xmm0);
+        a_.emit(asmjit::x86::Inst::kIdMovss, quotient, asmjit::x86::xmm0);
       }
       return Outcome::TranslatedWithFaultRoute;
     }
@@ -973,14 +1266,14 @@ namespace base::asjit {
         const bool wide = ins.opcode() != AngelScript::asBC_POWf;
 
         if (wide) {
-          a_.movsd(asmjit::x86::xmm0, Var64(ins.var1()));
+          a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm0, VarOpF64(ins.var1()));
           if (ins.opcode() == AngelScript::asBC_POWdi)
-            a_.cvtsi2sd(asmjit::x86::xmm1, Var32(ins.var2()));
+            a_.emit(asmjit::x86::Inst::kIdCvtsi2sd, asmjit::x86::xmm1, VarOp32(ins.var2()));
           else
-            a_.movsd(asmjit::x86::xmm1, Var64(ins.var2()));
+            a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm1, VarOpF64(ins.var2()));
         } else {
-          a_.movss(asmjit::x86::xmm0, Var32(ins.var1()));
-          a_.movss(asmjit::x86::xmm1, Var32(ins.var2()));
+          a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, VarOpF32(ins.var1()));
+          a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm1, VarOpF32(ins.var2()));
         }
 
         // The routine is chosen by width, and the choice is made here rather than at the call because
@@ -992,10 +1285,8 @@ namespace base::asjit {
 
         // The shadow space, for the reason the remainders above give: the callee writes its first four
         // argument slots below the return address whether or not it has four arguments.
-        a_.sub(asmjit::x86::rsp, 32);
         a_.mov(kScratch64, asmjit::Imm(routine));
         a_.call(kScratch64);
-        a_.add(asmjit::x86::rsp, 32);
 
         // Before the store, per the fault route's rule. The interpreter stores and then tests, so it
         // is the store that this moves rather than an effect it omits - and on the fault path the
@@ -1003,9 +1294,9 @@ namespace base::asjit {
         EmitInfinityGuard(wide, out_fault);
 
         if (wide)
-          a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
+          a_.emit(asmjit::x86::Inst::kIdMovsd, VarOpF64(ins.var0()), asmjit::x86::xmm0);
         else
-          a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
+          a_.emit(asmjit::x86::Inst::kIdMovss, VarOpF32(ins.var0()), asmjit::x86::xmm0);
         return Outcome::TranslatedWithFaultRoute;
       }
 
@@ -1049,7 +1340,6 @@ namespace base::asjit {
       }
 
       // Shadow space, for the reason the floating forms above give.
-      a_.sub(asmjit::x86::rsp, 32);
 
       // The out-parameter. The interpreter hands this routine an uninitialised stack local; it is
       // zeroed here instead, which is the value every path through the routine leaves behind anyway
@@ -1071,7 +1361,6 @@ namespace base::asjit {
       // The flag is read before the stack is put back rather than after, because `add rsp` would clear
       // the flags a branch placed behind it depends on.
       a_.movzx(kScratch2_32, asmjit::x86::byte_ptr(asmjit::x86::rsp));
-      a_.add(asmjit::x86::rsp, 32);
 
       *out_fault = a_.new_label();
       a_.test(kScratch2_32, kScratch2_32);
@@ -1089,64 +1378,64 @@ namespace base::asjit {
     case AngelScript::asBC_ADDIf:
       a_.mov(kScratch32, FloatBits(ins.singleAfterWords()));
       a_.movd(asmjit::x86::xmm1, kScratch32);
-      a_.movss(asmjit::x86::xmm0, Var32(ins.var1()));
-      a_.addss(asmjit::x86::xmm0, asmjit::x86::xmm1);
-      a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
+      a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, VarOpF32(ins.var1()));
+      a_.emit(asmjit::x86::Inst::kIdAddss, asmjit::x86::xmm0, asmjit::x86::xmm1);
+      a_.emit(asmjit::x86::Inst::kIdMovss, VarOpF32(ins.var0()), asmjit::x86::xmm0);
       return Outcome::Translated;
 
     case AngelScript::asBC_SUBIf:
       a_.mov(kScratch32, FloatBits(ins.singleAfterWords()));
       a_.movd(asmjit::x86::xmm1, kScratch32);
-      a_.movss(asmjit::x86::xmm0, Var32(ins.var1()));
-      a_.subss(asmjit::x86::xmm0, asmjit::x86::xmm1);
-      a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
+      a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, VarOpF32(ins.var1()));
+      a_.emit(asmjit::x86::Inst::kIdSubss, asmjit::x86::xmm0, asmjit::x86::xmm1);
+      a_.emit(asmjit::x86::Inst::kIdMovss, VarOpF32(ins.var0()), asmjit::x86::xmm0);
       return Outcome::Translated;
 
     case AngelScript::asBC_MULIf:
       a_.mov(kScratch32, FloatBits(ins.singleAfterWords()));
       a_.movd(asmjit::x86::xmm1, kScratch32);
-      a_.movss(asmjit::x86::xmm0, Var32(ins.var1()));
-      a_.mulss(asmjit::x86::xmm0, asmjit::x86::xmm1);
-      a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
+      a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, VarOpF32(ins.var1()));
+      a_.emit(asmjit::x86::Inst::kIdMulss, asmjit::x86::xmm0, asmjit::x86::xmm1);
+      a_.emit(asmjit::x86::Inst::kIdMovss, VarOpF32(ins.var0()), asmjit::x86::xmm0);
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
       // Comparisons
       // ----------------------------------------------------------------------
     case AngelScript::asBC_CMPi:
-      a_.mov(kScratch32, Var32(ins.var0()));
-      EmitCompareToValueRegister(kScratch32, Var32(ins.var1()), true);
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(ins.var0()));
+      EmitCompareToValueRegister(kScratch32, VarOp32(ins.var1()), true);
       return Outcome::TranslatedWithValueFlags;
 
     case AngelScript::asBC_CMPu:
-      a_.mov(kScratch32, Var32(ins.var0()));
-      EmitCompareToValueRegister(kScratch32, Var32(ins.var1()), false);
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(ins.var0()));
+      EmitCompareToValueRegister(kScratch32, VarOp32(ins.var1()), false);
       return Outcome::TranslatedWithValueFlags;
 
     case AngelScript::asBC_CMPIi:
-      a_.mov(kScratch32, Var32(ins.var0()));
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(ins.var0()));
       EmitCompareToValueRegister(kScratch32, asmjit::Imm(ins.integer()), true);
       return Outcome::TranslatedWithValueFlags;
 
     case AngelScript::asBC_CMPIu:
-      a_.mov(kScratch32, Var32(ins.var0()));
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(ins.var0()));
       EmitCompareToValueRegister(kScratch32, asmjit::Imm(ins.dword()), false);
       return Outcome::TranslatedWithValueFlags;
 
     case AngelScript::asBC_CMPf:
-      a_.movss(asmjit::x86::xmm1, Var32(ins.var1()));
-      EmitFloatCompareToValueRegister(Var32(ins.var0()), asmjit::x86::xmm1, false);
+      a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm1, VarOpF32(ins.var1()));
+      EmitFloatCompareToValueRegister(VarOpF32(ins.var0()), asmjit::x86::xmm1, false);
       return Outcome::TranslatedWithValueFlags;
 
     case AngelScript::asBC_CMPd:
-      a_.movsd(asmjit::x86::xmm1, Var64(ins.var1()));
-      EmitFloatCompareToValueRegister(Var64(ins.var0()), asmjit::x86::xmm1, true);
+      a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm1, VarOpF64(ins.var1()));
+      EmitFloatCompareToValueRegister(VarOpF64(ins.var0()), asmjit::x86::xmm1, true);
       return Outcome::TranslatedWithValueFlags;
 
     case AngelScript::asBC_CMPIf:
       a_.mov(kScratch32, FloatBits(ins.single()));
       a_.movd(asmjit::x86::xmm1, kScratch32);
-      EmitFloatCompareToValueRegister(Var32(ins.var0()), asmjit::x86::xmm1, false);
+      EmitFloatCompareToValueRegister(VarOpF32(ins.var0()), asmjit::x86::xmm1, false);
       return Outcome::TranslatedWithValueFlags;
 
       // ----------------------------------------------------------------------
@@ -1247,125 +1536,62 @@ namespace base::asjit {
       // as its 32-bit counterpart. They are worth having because a script that uses `int64` at all
       // tends to use it in a loop, where a single untranslated instruction costs the whole block.
     case AngelScript::asBC_ADDi64:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch64, Var64(ins.var2()));
-        a_.add(Var64(ins.var0()), kScratch64);
-      } else {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.add(kScratch64, Var64(ins.var2()));
-        a_.mov(Var64(ins.var0()), kScratch64);
-      }
+      EmitBinary64(asmjit::x86::Inst::kIdAdd, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_SUBi64:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch64, Var64(ins.var2()));
-        a_.sub(Var64(ins.var0()), kScratch64);
-      } else {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.sub(kScratch64, Var64(ins.var2()));
-        a_.mov(Var64(ins.var0()), kScratch64);
-      }
+      EmitBinary64(asmjit::x86::Inst::kIdSub, ins.var0(), ins.var1(), ins.var2(), false);
       return Outcome::Translated;
 
     case AngelScript::asBC_MULi64:
-      a_.mov(kScratch64, Var64(ins.var1()));
-      a_.imul(kScratch64, Var64(ins.var2()));
-      a_.mov(Var64(ins.var0()), kScratch64);
+      EmitBinary64(asmjit::x86::Inst::kIdImul, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_BAND64:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch64, Var64(ins.var2()));
-        a_.and_(Var64(ins.var0()), kScratch64);
-      } else {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.and_(kScratch64, Var64(ins.var2()));
-        a_.mov(Var64(ins.var0()), kScratch64);
-      }
+      EmitBinary64(asmjit::x86::Inst::kIdAnd, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_BOR64:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch64, Var64(ins.var2()));
-        a_.or_(Var64(ins.var0()), kScratch64);
-      } else {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.or_(kScratch64, Var64(ins.var2()));
-        a_.mov(Var64(ins.var0()), kScratch64);
-      }
+      EmitBinary64(asmjit::x86::Inst::kIdOr, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_BXOR64:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch64, Var64(ins.var2()));
-        a_.xor_(Var64(ins.var0()), kScratch64);
-      } else {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.xor_(kScratch64, Var64(ins.var2()));
-        a_.mov(Var64(ins.var0()), kScratch64);
-      }
+      EmitBinary64(asmjit::x86::Inst::kIdXor, ins.var0(), ins.var1(), ins.var2(), true);
       return Outcome::Translated;
 
     case AngelScript::asBC_BSLL64:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch2_64, Var64(ins.var2()));
-        a_.shl(Var64(ins.var0()), asmjit::x86::cl);
-      } else {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.mov(kScratch2_64, Var64(ins.var2()));
-        a_.shl(kScratch64, asmjit::x86::cl);
-        a_.mov(Var64(ins.var0()), kScratch64);
-      }
+      EmitShift64(asmjit::x86::Inst::kIdShl, ins.var0(), ins.var1(), ins.var2());
       return Outcome::Translated;
 
     case AngelScript::asBC_BSRL64:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch2_64, Var64(ins.var2()));
-        a_.shr(Var64(ins.var0()), asmjit::x86::cl);
-      } else {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.mov(kScratch2_64, Var64(ins.var2()));
-        a_.shr(kScratch64, asmjit::x86::cl);
-        a_.mov(Var64(ins.var0()), kScratch64);
-      }
+      EmitShift64(asmjit::x86::Inst::kIdShr, ins.var0(), ins.var1(), ins.var2());
       return Outcome::Translated;
 
     case AngelScript::asBC_BSRA64:
-      if (ins.var0() == ins.var1()) {
-        a_.mov(kScratch2_64, Var64(ins.var2()));
-        a_.sar(Var64(ins.var0()), asmjit::x86::cl);
-      } else {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.mov(kScratch2_64, Var64(ins.var2()));
-        a_.sar(kScratch64, asmjit::x86::cl);
-        a_.mov(Var64(ins.var0()), kScratch64);
-      }
+      EmitShift64(asmjit::x86::Inst::kIdSar, ins.var0(), ins.var1(), ins.var2());
       return Outcome::Translated;
 
     case AngelScript::asBC_NEGi64:
-      a_.neg(Var64(ins.var0()));
+      a_.emit(asmjit::x86::Inst::kIdNeg, VarOp64(ins.var0()));
       return Outcome::Translated;
 
     case AngelScript::asBC_BNOT64:
-      a_.not_(Var64(ins.var0()));
+      a_.emit(asmjit::x86::Inst::kIdNot, VarOp64(ins.var0()));
       return Outcome::Translated;
 
     case AngelScript::asBC_CMPi64:
-      a_.mov(kScratch64, Var64(ins.var0()));
-      EmitCompareToValueRegister(kScratch64, Var64(ins.var1()), true);
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(ins.var0()));
+      EmitCompareToValueRegister(kScratch64, VarOp64(ins.var1()), true);
       return Outcome::TranslatedWithValueFlags;
 
     case AngelScript::asBC_CMPu64:
-      a_.mov(kScratch64, Var64(ins.var0()));
-      EmitCompareToValueRegister(kScratch64, Var64(ins.var1()), false);
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(ins.var0()));
+      EmitCompareToValueRegister(kScratch64, VarOp64(ins.var1()), false);
       return Outcome::TranslatedWithValueFlags;
 
     case AngelScript::asBC_CmpPtr:
-      // The interpreter's own comment wonders why this is not an equals; either way it produces the
-      // same -1/0/1, against an unsigned comparison, which is what it is written as here.
-      a_.mov(kScratch64, Var64(ins.var0()));
-      EmitCompareToValueRegister(kScratch64, Var64(ins.var1()), false);
+      a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(ins.var0()));
+      EmitCompareToValueRegister(kScratch64, VarOp64(ins.var1()), false);
       return Outcome::TranslatedWithValueFlags;
 
       // ----------------------------------------------------------------------
@@ -1601,52 +1827,50 @@ namespace base::asjit {
       // read from or written to it at a width chosen by the opcode.
     case AngelScript::asBC_WRTV1:
       a_.mov(kScratch64, ValueRegister64());
-      a_.mov(kScratch2_32, Var32(ins.var0()));
+      LoadVarBits32(ins.var0(), kScratch2_64);
       a_.mov(asmjit::x86::byte_ptr(kScratch64), asmjit::x86::cl);
       return Outcome::Translated;
 
     case AngelScript::asBC_WRTV2:
       a_.mov(kScratch64, ValueRegister64());
-      a_.mov(kScratch2_32, Var32(ins.var0()));
+      LoadVarBits32(ins.var0(), kScratch2_64);
       a_.mov(asmjit::x86::word_ptr(kScratch64), asmjit::x86::cx);
       return Outcome::Translated;
 
     case AngelScript::asBC_WRTV4:
       a_.mov(kScratch64, ValueRegister64());
-      a_.mov(kScratch2_32, Var32(ins.var0()));
+      LoadVarBits32(ins.var0(), kScratch2_64);
       a_.mov(asmjit::x86::dword_ptr(kScratch64), kScratch2_32);
       return Outcome::Translated;
 
     case AngelScript::asBC_WRTV8:
       a_.mov(kScratch64, ValueRegister64());
-      a_.mov(kScratch2_64, Var64(ins.var0()));
+      LoadVarBits64(ins.var0(), kScratch2_64);
       a_.mov(asmjit::x86::qword_ptr(kScratch64), kScratch2_64);
       return Outcome::Translated;
 
     case AngelScript::asBC_RDR1:
-      // Reads a byte and clears the rest of the dword, exactly as the interpreter writes bytes 1-3 as
-      // zero rather than leaving whatever the variable held.
       a_.mov(kScratch64, ValueRegister64());
       a_.movzx(kScratch32, asmjit::x86::byte_ptr(kScratch64));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      StoreVarBits32(ins.var0(), kScratch64);
       return Outcome::Translated;
 
     case AngelScript::asBC_RDR2:
       a_.mov(kScratch64, ValueRegister64());
       a_.movzx(kScratch32, asmjit::x86::word_ptr(kScratch64));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      StoreVarBits32(ins.var0(), kScratch64);
       return Outcome::Translated;
 
     case AngelScript::asBC_RDR4:
       a_.mov(kScratch64, ValueRegister64());
       a_.mov(kScratch32, asmjit::x86::dword_ptr(kScratch64));
-      a_.mov(Var32(ins.var0()), kScratch32);
+      StoreVarBits32(ins.var0(), kScratch64);
       return Outcome::Translated;
 
     case AngelScript::asBC_RDR8:
       a_.mov(kScratch64, ValueRegister64());
       a_.mov(kScratch64, asmjit::x86::qword_ptr(kScratch64));
-      a_.mov(Var64(ins.var0()), kScratch64);
+      StoreVarBits64(ins.var0(), kScratch64);
       return Outcome::Translated;
 
       // ----------------------------------------------------------------------
@@ -1783,7 +2007,6 @@ namespace base::asjit {
 
       // Shadow space for both calls at once - neither has more than one argument, and allocating it
       // once keeps the stack balanced on the one path out of here.
-      a_.sub(asmjit::x86::rsp, 32);
 
       a_.mov(kScratch2_32, size);
       a_.mov(kScratch64, asmjit::Imm(reinterpret_cast<std::uint64_t>(&AngelScript::asAllocMem)));
@@ -1800,7 +2023,6 @@ namespace base::asjit {
       a_.mov(kScratch64, asmjit::Imm(reinterpret_cast<std::uint64_t>(static_cast<void* (*)(void*, int, std::size_t)>(&std::memset))));
       a_.call(kScratch64);
 
-      a_.add(asmjit::x86::rsp, 32);
       return Outcome::Translated;
     }
 
@@ -1915,13 +2137,21 @@ namespace base::asjit {
           a_.mov(kScratch2_32, asmjit::x86::dword_ptr(asmjit::x86::rdx, offset));
           a_.mov(asmjit::x86::dword_ptr(kScratch64, offset), kScratch2_32);
         };
+        const auto copy16 = [&](std::int32_t offset) {
+          a_.movdqu(asmjit::x86::xmm0, asmjit::x86::xmmword_ptr(asmjit::x86::rdx, offset));
+          a_.movdqu(asmjit::x86::xmmword_ptr(kScratch64, offset), asmjit::x86::xmm0);
+        };
 
-        for (std::int64_t offset = 0; offset < size_in_bytes; offset += 8) {
-          if (size_in_bytes - offset >= 8)
-            copy8(static_cast<std::int32_t>(offset));
-          else
-            copy4(static_cast<std::int32_t>(offset));
+        std::int64_t offset = 0;
+        for (; size_in_bytes - offset >= 16; offset += 16)
+          copy16(static_cast<std::int32_t>(offset));
+        const auto remainder = size_in_bytes - offset;
+        if (remainder >= 8) {
+          copy8(static_cast<std::int32_t>(offset));
+          offset += 8;
         }
+        if (size_in_bytes - offset >= 4)
+          copy4(static_cast<std::int32_t>(offset));
       } else {
         // Past the limit, unrolling loses: the code is emitted per instruction, so a large copy would
         // cost its own length in instructions and inflate the function for a case that is rare in a

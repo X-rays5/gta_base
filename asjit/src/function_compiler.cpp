@@ -7,6 +7,7 @@
 #include <asmjit/core/error_handler.h>
 #include <asmjit/x86.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -15,8 +16,18 @@
 
 #include "abi.hpp"
 #include "bytecode.hpp"
+#include "bytecode_optimizer.hpp"
+
+#include <cstring>
 #include "emitter.hpp"
 #include "runtime.hpp"
+
+// Engine-internal free function already linked by this target; declared, not included, the same way
+// runtime.cpp reaches it. It returns the number of stack dwords the call consumed.
+namespace AngelScript {
+  class asCContext;
+  int CallSystemFunction(int id, asCContext* context);
+} // namespace AngelScript
 
 namespace base::asjit {
   namespace {
@@ -495,6 +506,9 @@ namespace base::asjit {
       case AngelScript::asBC_CMPi64:
       case AngelScript::asBC_CMPu64:
       case AngelScript::asBC_CmpPtr:
+      case AngelScript::asBC_CMPf:
+      case AngelScript::asBC_CMPd:
+      case AngelScript::asBC_CMPIf:
         return true;
       default:
         return false;
@@ -508,33 +522,41 @@ namespace base::asjit {
 
     // Emits the comparison's flags without materialising -1/0/1 into the value register. Only used
     // when the following branch is the comparison's only consumer.
-    void EmitDirectCompare(asmjit::x86::Assembler& a, const asmjit::x86::Gp& fp,
+    void EmitDirectCompare(asmjit::x86::Assembler& a, const Emitter::Abi& abi,
                            const Instruction& ins) noexcept {
-      const auto var32 = [&](std::int32_t var) {
-        return asmjit::x86::dword_ptr(fp, -var * static_cast<std::int32_t>(kDwordSize));
+      const auto var_op32 = [&](std::int32_t var) {
+        for (std::size_t i = 0; i < abi.promoted_count; ++i) {
+          if (abi.promoted[i].var == var)
+            return asmjit::Operand(abi.promoted[i].reg.r32());
+        }
+        return asmjit::Operand(asmjit::x86::dword_ptr(abi.fp, -var * static_cast<std::int32_t>(kDwordSize)));
       };
-      const auto var64 = [&](std::int32_t var) {
-        return asmjit::x86::qword_ptr(fp, -var * static_cast<std::int32_t>(kDwordSize));
+      const auto var_op64 = [&](std::int32_t var) {
+        for (std::size_t i = 0; i < abi.promoted_count; ++i) {
+          if (abi.promoted[i].var == var)
+            return asmjit::Operand(abi.promoted[i].reg);
+        }
+        return asmjit::Operand(asmjit::x86::qword_ptr(abi.fp, -var * static_cast<std::int32_t>(kDwordSize)));
       };
 
       switch (ins.opcode()) {
       case AngelScript::asBC_CMPi:
       case AngelScript::asBC_CMPu:
-        a.mov(asmjit::x86::eax, var32(ins.var0()));
-        a.cmp(asmjit::x86::eax, var32(ins.var1()));
+        a.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::eax, var_op32(ins.var0()));
+        a.emit(asmjit::x86::Inst::kIdCmp, asmjit::x86::eax, var_op32(ins.var1()));
         return;
       case AngelScript::asBC_CMPIi:
-        a.cmp(var32(ins.var0()), ins.integer());
+        a.emit(asmjit::x86::Inst::kIdCmp, var_op32(ins.var0()), asmjit::Imm(ins.integer()));
         return;
       case AngelScript::asBC_CMPIu:
-        a.mov(asmjit::x86::eax, var32(ins.var0()));
-        a.cmp(asmjit::x86::eax, asmjit::Imm(ins.dword()));
+        a.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::eax, var_op32(ins.var0()));
+        a.emit(asmjit::x86::Inst::kIdCmp, asmjit::x86::eax, asmjit::Imm(ins.dword()));
         return;
       case AngelScript::asBC_CMPi64:
       case AngelScript::asBC_CMPu64:
       case AngelScript::asBC_CmpPtr:
-        a.mov(asmjit::x86::rax, var64(ins.var0()));
-        a.cmp(asmjit::x86::rax, var64(ins.var1()));
+        a.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::rax, var_op64(ins.var0()));
+        a.emit(asmjit::x86::Inst::kIdCmp, asmjit::x86::rax, var_op64(ins.var1()));
         return;
       default:
         return;
@@ -577,15 +599,593 @@ namespace base::asjit {
       }
     }
 
+    constexpr auto kFloatScratch = asmjit::x86::xmm0;
+
+    [[nodiscard]] bool IsFloatCompare(AngelScript::asEBCInstr opcode) noexcept {
+      return opcode == AngelScript::asBC_CMPf || opcode == AngelScript::asBC_CMPd ||
+             opcode == AngelScript::asBC_CMPIf;
+    }
+
+    [[nodiscard]] std::uint32_t FloatBits32(float value) noexcept {
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &value, sizeof(bits));
+      return bits;
+    }
+
+    void EmitDirectFloatCompare(asmjit::x86::Assembler& a, const Emitter::Abi& abi,
+                                const Instruction& ins) noexcept {
+      const auto op32 = [&](std::int32_t var) {
+        for (std::size_t i = 0; i < abi.promoted_count; ++i) {
+          if (abi.promoted[i].var == var) {
+            if (abi.promoted[i].is_xmm)
+              return asmjit::Operand(abi.promoted[i].vec);
+            break;
+          }
+        }
+        return asmjit::Operand(asmjit::x86::dword_ptr(abi.fp, -var * static_cast<std::int32_t>(kDwordSize)));
+      };
+      const auto op64 = [&](std::int32_t var) {
+        for (std::size_t i = 0; i < abi.promoted_count; ++i) {
+          if (abi.promoted[i].var == var) {
+            if (abi.promoted[i].is_xmm)
+              return asmjit::Operand(abi.promoted[i].vec);
+            break;
+          }
+        }
+        return asmjit::Operand(asmjit::x86::qword_ptr(abi.fp, -var * static_cast<std::int32_t>(kDwordSize)));
+      };
+
+      switch (ins.opcode()) {
+      case AngelScript::asBC_CMPf:
+        a.emit(asmjit::x86::Inst::kIdMovss, kFloatScratch, op32(ins.var0()));
+        a.emit(asmjit::x86::Inst::kIdUcomiss, kFloatScratch, op32(ins.var1()));
+        return;
+      case AngelScript::asBC_CMPd:
+        a.emit(asmjit::x86::Inst::kIdMovsd, kFloatScratch, op64(ins.var0()));
+        a.emit(asmjit::x86::Inst::kIdUcomisd, kFloatScratch, op64(ins.var1()));
+        return;
+      case AngelScript::asBC_CMPIf:
+        a.mov(asmjit::x86::eax, asmjit::Imm(FloatBits32(ins.single())));
+        a.movd(asmjit::x86::xmm1, asmjit::x86::eax);
+        a.emit(asmjit::x86::Inst::kIdMovss, kFloatScratch, op32(ins.var0()));
+        a.emit(asmjit::x86::Inst::kIdUcomiss, kFloatScratch, asmjit::x86::xmm1);
+        return;
+      default:
+        return;
+      }
+    }
+
+    void EmitDirectFloatRelation(asmjit::x86::Assembler& a, BranchRelation relation,
+                                 const asmjit::Label& taken) {
+      switch (relation) {
+      case BranchRelation::Equal: {
+        const asmjit::Label skip = a.new_label();
+        a.jp(skip);
+        a.je(taken);
+        a.bind(skip);
+        return;
+      }
+      case BranchRelation::NotEqual:
+        a.jp(taken);
+        a.jne(taken);
+        return;
+      case BranchRelation::Negative: {
+        const asmjit::Label skip = a.new_label();
+        a.jp(skip);
+        a.jb(taken);
+        a.bind(skip);
+        return;
+      }
+      case BranchRelation::NotNegative:
+        a.jp(taken);
+        a.jae(taken);
+        return;
+      case BranchRelation::Positive:
+        a.jp(taken);
+        a.ja(taken);
+        return;
+      case BranchRelation::NotPositive: {
+        const asmjit::Label skip = a.new_label();
+        a.jp(skip);
+        a.jbe(taken);
+        a.bind(skip);
+        return;
+      }
+      }
+    }
+
+    struct PromotionPlan {
+      std::vector<PromotedVar> vars;
+    };
+
+    // Chooses scalar frame variables that can live in callee-saved native registers for the whole
+    // function. A variable is only eligible if every instruction touching it is one the emitter has a
+    // register-aware translation for, no instruction takes its address, and all accesses agree on a
+    // 4- or 8-byte width.
+    [[nodiscard]] PromotionPlan AnalyzePromotion(const ByteCode* blob, std::uint32_t length,
+                                                 bool needs_string_registers) {
+      PromotionPlan plan;
+      enum class VarKind { Unknown, Int, Float, Double };
+      struct VarInfo {
+        std::uint8_t width = 0;
+        VarKind kind = VarKind::Unknown;
+        bool unsafe = false;
+        std::uint32_t accesses = 0;
+      };
+      std::map<std::int32_t, VarInfo> vars;
+      bool has_gc_or_call_ops = false;
+
+      const auto note = [&](std::int32_t var, std::uint8_t width, VarKind kind = VarKind::Unknown) {
+        auto& info = vars[var];
+        ++info.accesses;
+        if (width != 4 && width != 8) {
+          info.unsafe = true;
+          return;
+        }
+        if (info.width != 0 && info.width != width)
+          info.unsafe = true;
+        else
+          info.width = width;
+        if (kind != VarKind::Unknown) {
+          if (info.kind != VarKind::Unknown && info.kind != kind)
+            info.unsafe = true;
+          else
+            info.kind = kind;
+        }
+      };
+      const auto unsafe = [&](std::int32_t var) {
+        auto& info = vars[var];
+        ++info.accesses;
+        info.unsafe = true;
+      };
+
+      for (std::uint32_t pc = 0; pc < length;) {
+        const Instruction ins(blob + pc);
+        const auto size = ins.size();
+        if (size == 0 || pc + size > length)
+          return {};
+        const auto op = ins.opcode();
+
+        switch (op) {
+        // No frame-variable operand.
+        case AngelScript::asBC_PopPtr:
+        case AngelScript::asBC_PshGPtr:
+        case AngelScript::asBC_PshC4:
+        case AngelScript::asBC_PshG4:
+        case AngelScript::asBC_SwapPtr:
+        case AngelScript::asBC_PshC8:
+        case AngelScript::asBC_PopRPtr:
+        case AngelScript::asBC_PshRPtr:
+        case AngelScript::asBC_CALL:
+        case AngelScript::asBC_RET:
+        case AngelScript::asBC_JMP:
+        case AngelScript::asBC_JZ:
+        case AngelScript::asBC_JNZ:
+        case AngelScript::asBC_JS:
+        case AngelScript::asBC_JNS:
+        case AngelScript::asBC_JP:
+        case AngelScript::asBC_JNP:
+        case AngelScript::asBC_TZ:
+        case AngelScript::asBC_TNZ:
+        case AngelScript::asBC_TS:
+        case AngelScript::asBC_TNS:
+        case AngelScript::asBC_TP:
+        case AngelScript::asBC_TNP:
+        case AngelScript::asBC_INCi16:
+        case AngelScript::asBC_INCi8:
+        case AngelScript::asBC_DECi16:
+        case AngelScript::asBC_DECi8:
+        case AngelScript::asBC_INCi:
+        case AngelScript::asBC_DECi:
+        case AngelScript::asBC_INCf:
+        case AngelScript::asBC_DECf:
+        case AngelScript::asBC_INCd:
+        case AngelScript::asBC_DECd:
+        case AngelScript::asBC_COPY:
+        case AngelScript::asBC_RDSPtr:
+        case AngelScript::asBC_CALLSYS:
+        case AngelScript::asBC_SUSPEND:
+        case AngelScript::asBC_ALLOC:
+        case AngelScript::asBC_REFCPY:
+        case AngelScript::asBC_CHKREF:
+        case AngelScript::asBC_PshNull:
+        case AngelScript::asBC_OBJTYPE:
+        case AngelScript::asBC_TYPEID:
+        case AngelScript::asBC_ADDSi:
+        case AngelScript::asBC_LDG:
+        case AngelScript::asBC_PGA:
+        case AngelScript::asBC_VAR:
+        case AngelScript::asBC_SetG4:
+        case AngelScript::asBC_ChkRefS:
+        case AngelScript::asBC_CALLINTF:
+        case AngelScript::asBC_ChkNullS:
+        case AngelScript::asBC_ClrHi:
+        case AngelScript::asBC_JitEntry:
+        case AngelScript::asBC_CallPtr:
+        case AngelScript::asBC_FuncPtr:
+        case AngelScript::asBC_LoadThisR:
+        case AngelScript::asBC_Cast:
+        case AngelScript::asBC_JLowZ:
+        case AngelScript::asBC_JLowNZ:
+        case AngelScript::asBC_Thiscall1:
+          break;
+
+        // Supported variable accesses.
+        case AngelScript::asBC_SetV4:
+        case AngelScript::asBC_CpyVtoR4:
+        case AngelScript::asBC_CpyRtoV4:
+        case AngelScript::asBC_CpyVtoG4:
+        case AngelScript::asBC_CpyGtoV4:
+        case AngelScript::asBC_LdGRdR4:
+        case AngelScript::asBC_PshV4:
+          note(ins.var0(), 4);
+          break;
+
+        case AngelScript::asBC_IncVi:
+        case AngelScript::asBC_DecVi:
+        case AngelScript::asBC_NEGi:
+        case AngelScript::asBC_BNOT:
+        case AngelScript::asBC_CMPIi:
+        case AngelScript::asBC_CMPIu:
+          note(ins.var0(), 4, VarKind::Int);
+          break;
+
+        case AngelScript::asBC_SetV8:
+        case AngelScript::asBC_CpyVtoR8:
+        case AngelScript::asBC_CpyRtoV8:
+        case AngelScript::asBC_PshV8:
+        case AngelScript::asBC_PshVPtr:
+          note(ins.var0(), 8);
+          break;
+
+        case AngelScript::asBC_NEGi64:
+        case AngelScript::asBC_BNOT64:
+          note(ins.var0(), 8, VarKind::Int);
+          break;
+
+        case AngelScript::asBC_WRTV1:
+        case AngelScript::asBC_WRTV2:
+        case AngelScript::asBC_WRTV4:
+        case AngelScript::asBC_RDR1:
+        case AngelScript::asBC_RDR2:
+        case AngelScript::asBC_RDR4:
+          note(ins.var0(), 4);
+          break;
+        case AngelScript::asBC_WRTV8:
+        case AngelScript::asBC_RDR8:
+          note(ins.var0(), 8);
+          break;
+
+        case AngelScript::asBC_CpyVtoV4:
+          note(ins.var0(), 4);
+          note(ins.var1(), 4);
+          break;
+
+        case AngelScript::asBC_CMPi:
+        case AngelScript::asBC_CMPu:
+        case AngelScript::asBC_ADDIi:
+        case AngelScript::asBC_SUBIi:
+        case AngelScript::asBC_MULIi:
+          note(ins.var0(), 4, VarKind::Int);
+          note(ins.var1(), 4, VarKind::Int);
+          break;
+
+        case AngelScript::asBC_CpyVtoV8:
+          note(ins.var0(), 8);
+          note(ins.var1(), 8);
+          break;
+
+        case AngelScript::asBC_CMPi64:
+        case AngelScript::asBC_CMPu64:
+        case AngelScript::asBC_CmpPtr:
+          note(ins.var0(), 8, VarKind::Int);
+          note(ins.var1(), 8, VarKind::Int);
+          break;
+
+        case AngelScript::asBC_BAND:
+        case AngelScript::asBC_BOR:
+        case AngelScript::asBC_BXOR:
+        case AngelScript::asBC_BSLL:
+        case AngelScript::asBC_BSRL:
+        case AngelScript::asBC_BSRA:
+        case AngelScript::asBC_ADDi:
+        case AngelScript::asBC_SUBi:
+        case AngelScript::asBC_MULi:
+        case AngelScript::asBC_DIVi:
+        case AngelScript::asBC_MODi:
+        case AngelScript::asBC_DIVu:
+        case AngelScript::asBC_MODu:
+          note(ins.var0(), 4, VarKind::Int);
+          note(ins.var1(), 4, VarKind::Int);
+          note(ins.var2(), 4, VarKind::Int);
+          break;
+
+        case AngelScript::asBC_BAND64:
+        case AngelScript::asBC_BOR64:
+        case AngelScript::asBC_BXOR64:
+        case AngelScript::asBC_BSLL64:
+        case AngelScript::asBC_BSRL64:
+        case AngelScript::asBC_BSRA64:
+        case AngelScript::asBC_ADDi64:
+        case AngelScript::asBC_SUBi64:
+        case AngelScript::asBC_MULi64:
+        case AngelScript::asBC_DIVi64:
+        case AngelScript::asBC_MODi64:
+        case AngelScript::asBC_DIVu64:
+        case AngelScript::asBC_MODu64:
+          note(ins.var0(), 8, VarKind::Int);
+          note(ins.var1(), 8, VarKind::Int);
+          note(ins.var2(), 8, VarKind::Int);
+          break;
+
+        // Variables untouched by the emitter's register-aware paths are excluded.
+        case AngelScript::asBC_NEGf:
+          note(ins.var0(), 4, VarKind::Float);
+          break;
+
+        case AngelScript::asBC_NEGd:
+          note(ins.var0(), 8, VarKind::Double);
+          break;
+
+        case AngelScript::asBC_ADDf:
+        case AngelScript::asBC_SUBf:
+        case AngelScript::asBC_MULf:
+        case AngelScript::asBC_DIVf:
+        case AngelScript::asBC_MODf:
+          note(ins.var0(), 4, VarKind::Float);
+          note(ins.var1(), 4, VarKind::Float);
+          note(ins.var2(), 4, VarKind::Float);
+          break;
+
+        case AngelScript::asBC_ADDd:
+        case AngelScript::asBC_SUBd:
+        case AngelScript::asBC_MULd:
+        case AngelScript::asBC_DIVd:
+        case AngelScript::asBC_MODd:
+          note(ins.var0(), 8, VarKind::Double);
+          note(ins.var1(), 8, VarKind::Double);
+          note(ins.var2(), 8, VarKind::Double);
+          break;
+
+        case AngelScript::asBC_CMPf:
+          note(ins.var0(), 4, VarKind::Float);
+          note(ins.var1(), 4, VarKind::Float);
+          break;
+
+        case AngelScript::asBC_CMPd:
+          note(ins.var0(), 8, VarKind::Double);
+          note(ins.var1(), 8, VarKind::Double);
+          break;
+
+        case AngelScript::asBC_CMPIf:
+          note(ins.var0(), 4, VarKind::Float);
+          break;
+
+        case AngelScript::asBC_ADDIf:
+        case AngelScript::asBC_SUBIf:
+        case AngelScript::asBC_MULIf:
+          note(ins.var0(), 4, VarKind::Float);
+          note(ins.var1(), 4, VarKind::Float);
+          break;
+
+        case AngelScript::asBC_NOT:
+        case AngelScript::asBC_PSF:
+        case AngelScript::asBC_JMPP:
+        case AngelScript::asBC_FREE:
+        case AngelScript::asBC_LOADOBJ:
+        case AngelScript::asBC_STOREOBJ:
+        case AngelScript::asBC_ClrVPtr:
+        case AngelScript::asBC_ChkNullV:
+        case AngelScript::asBC_LoadRObjR:
+        case AngelScript::asBC_LoadVObjR:
+        case AngelScript::asBC_RefCpyV:
+        case AngelScript::asBC_AllocMem:
+        case AngelScript::asBC_SetListSize:
+        case AngelScript::asBC_PshListElmnt:
+        case AngelScript::asBC_SetListType:
+        case AngelScript::asBC_LDV:
+        case AngelScript::asBC_SetV1:
+        case AngelScript::asBC_SetV2:
+          unsafe(ins.var0());
+          break;
+
+        case AngelScript::asBC_iTOf:
+        case AngelScript::asBC_fTOi:
+        case AngelScript::asBC_uTOf:
+        case AngelScript::asBC_fTOu:
+        case AngelScript::asBC_sbTOi:
+        case AngelScript::asBC_swTOi:
+        case AngelScript::asBC_ubTOi:
+        case AngelScript::asBC_uwTOi:
+        case AngelScript::asBC_iTOb:
+        case AngelScript::asBC_iTOw:
+        case AngelScript::asBC_i64TOd:
+        case AngelScript::asBC_u64TOd:
+        case AngelScript::asBC_dTOi64:
+        case AngelScript::asBC_dTOu64:
+          unsafe(ins.var0());
+          break;
+
+        case AngelScript::asBC_iTOd:
+        case AngelScript::asBC_uTOd:
+        case AngelScript::asBC_fTOd:
+        case AngelScript::asBC_dTOi:
+        case AngelScript::asBC_dTOu:
+        case AngelScript::asBC_dTOf:
+        case AngelScript::asBC_iTOi64:
+        case AngelScript::asBC_uTOi64:
+        case AngelScript::asBC_i64TOi:
+        case AngelScript::asBC_i64TOf:
+        case AngelScript::asBC_u64TOf:
+        case AngelScript::asBC_fTOi64:
+        case AngelScript::asBC_fTOu64:
+          unsafe(ins.var0());
+          unsafe(ins.var1());
+          break;
+
+        case AngelScript::asBC_POWf:
+        case AngelScript::asBC_POWd:
+        case AngelScript::asBC_POWdi:
+        case AngelScript::asBC_POWi:
+        case AngelScript::asBC_POWu:
+        case AngelScript::asBC_POWi64:
+        case AngelScript::asBC_POWu64:
+          unsafe(ins.var0());
+          unsafe(ins.var1());
+          unsafe(ins.var2());
+          break;
+
+        // Indirect frame access: no variable can be promoted safely alongside these.
+        case AngelScript::asBC_GETOBJ:
+        case AngelScript::asBC_GETOBJREF:
+        case AngelScript::asBC_GETREF:
+        case AngelScript::asBC_STR:
+        case AngelScript::asBC_CALLBND:
+          return {};
+
+        default:
+          return {};
+        }
+
+        switch (op) {
+        case AngelScript::asBC_CALL:
+        case AngelScript::asBC_CALLINTF:
+        case AngelScript::asBC_CALLSYS:
+        case AngelScript::asBC_CallPtr:
+        case AngelScript::asBC_Thiscall1:
+        case AngelScript::asBC_ALLOC:
+        case AngelScript::asBC_FREE:
+        case AngelScript::asBC_Cast:
+        case AngelScript::asBC_REFCPY:
+        case AngelScript::asBC_RefCpyV:
+        case AngelScript::asBC_LOADOBJ:
+        case AngelScript::asBC_STOREOBJ:
+        case AngelScript::asBC_GETOBJ:
+        case AngelScript::asBC_GETOBJREF:
+        case AngelScript::asBC_GETREF:
+        case AngelScript::asBC_AllocMem:
+        case AngelScript::asBC_SetListSize:
+        case AngelScript::asBC_PshListElmnt:
+        case AngelScript::asBC_SetListType:
+        case AngelScript::asBC_COPY:
+        case AngelScript::asBC_POWf:
+        case AngelScript::asBC_POWd:
+        case AngelScript::asBC_POWdi:
+        case AngelScript::asBC_POWi:
+        case AngelScript::asBC_POWu:
+        case AngelScript::asBC_POWi64:
+        case AngelScript::asBC_POWu64:
+        case AngelScript::asBC_MODf:
+        case AngelScript::asBC_MODd:
+          has_gc_or_call_ops = true;
+          break;
+        default:
+          break;
+        }
+
+        pc += static_cast<std::uint32_t>(size);
+      }
+
+      struct Candidate {
+        PromotedVar var;
+        std::uint32_t accesses;
+        VarKind kind;
+      };
+      std::vector<Candidate> candidates;
+      for (const auto& [var, info] : vars) {
+        if (info.unsafe || (info.width != 4 && info.width != 8) || info.accesses < 2)
+          continue;
+        VarKind kind = info.kind;
+        if (kind == VarKind::Float && info.width != 4)
+          continue;
+        if (kind == VarKind::Double && info.width != 8)
+          continue;
+        // An untyped 8-byte slot can be a handle; keep those in memory whenever the function can
+        // trigger the GC or hand a frame to the engine. Typed numerics are safe in registers.
+        if (info.width == 8 && kind == VarKind::Unknown && has_gc_or_call_ops)
+          continue;
+        if (kind == VarKind::Unknown)
+          kind = VarKind::Int;
+        candidates.push_back({PromotedVar{var, info.width, {}, {}, false, false}, info.accesses, kind});
+      }
+      std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.accesses != b.accesses)
+          return a.accesses > b.accesses;
+        return a.var.var < b.var.var;
+      });
+
+      struct RegSlot {
+        asmjit::x86::Gp gp;
+        asmjit::x86::Vec vec;
+        bool xmm = false;
+        bool is_volatile = false;
+      };
+      std::vector<RegSlot> slots;
+      slots.push_back({asmjit::x86::r15, {}, false, false});
+      slots.push_back({asmjit::x86::rbp, {}, false, false});
+      if (!needs_string_registers) {
+        slots.push_back({asmjit::x86::rdi, {}, false, false});
+        slots.push_back({asmjit::x86::rsi, {}, false, false});
+      }
+      const std::size_t fixed_gprs = slots.size();
+      if (!has_gc_or_call_ops) {
+        slots.push_back({asmjit::x86::r8, {}, false, true});
+        slots.push_back({asmjit::x86::r9, {}, false, true});
+        slots.push_back({asmjit::x86::r10, {}, false, true});
+        slots.push_back({asmjit::x86::r11, {}, false, true});
+      }
+      slots.push_back({asmjit::x86::Gp{}, asmjit::x86::xmm6, true, false});
+      slots.push_back({asmjit::x86::Gp{}, asmjit::x86::xmm7, true, false});
+      slots.push_back({asmjit::x86::Gp{}, asmjit::x86::xmm8, true, false});
+      slots.push_back({asmjit::x86::Gp{}, asmjit::x86::xmm9, true, false});
+      slots.push_back({asmjit::x86::Gp{}, asmjit::x86::xmm10, true, false});
+      slots.push_back({asmjit::x86::Gp{}, asmjit::x86::xmm11, true, false});
+      if (!has_gc_or_call_ops) {
+        slots.push_back({asmjit::x86::Gp{}, asmjit::x86::xmm3, true, true});
+        slots.push_back({asmjit::x86::Gp{}, asmjit::x86::xmm4, true, true});
+        slots.push_back({asmjit::x86::Gp{}, asmjit::x86::xmm5, true, true});
+      }
+      (void)fixed_gprs;
+
+      std::vector<bool> used(slots.size(), false);
+      for (auto& candidate : candidates) {
+        const bool wants_xmm = candidate.kind == VarKind::Float || candidate.kind == VarKind::Double;
+        bool assigned = false;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+          if (used[i] || slots[i].xmm != wants_xmm)
+            continue;
+          used[i] = true;
+          candidate.var.is_xmm = slots[i].xmm;
+          candidate.var.is_volatile = slots[i].is_volatile;
+          if (wants_xmm) {
+            candidate.var.vec = slots[i].vec;
+            if (candidate.kind == VarKind::Float)
+              candidate.var.width = 4;
+          } else {
+            candidate.var.reg = slots[i].gp;
+          }
+          assigned = true;
+          break;
+        }
+        if (!assigned) {
+          // Pools are allocated in preference order, so once one kind's slots are exhausted later
+          // candidates of that kind cannot be placed. Continue to let the other pool fill.
+          continue;
+        }
+        plan.vars.push_back(candidate.var);
+      }
+      return plan;
+    }
+
     // The condition each conditional branch actually tests, then the branch itself.
     void EmitBranch(asmjit::x86::Assembler& a, const Emitter::Abi& abi, AngelScript::asEBCInstr opcode, BranchSource source, const asmjit::Label& taken) {
       if (source == BranchSource::ValueRegister) {
         // The two low-width tests read a byte, the six others the low dword - the same width asBC_NOT
         // reads, and a different one from the pair, which is why those two cannot share a comparison.
         if (opcode == AngelScript::asBC_JLowZ || opcode == AngelScript::asBC_JLowNZ)
-          a.cmp(asmjit::x86::byte_ptr(abi.regs, static_cast<std::int32_t>(kOffValueRegister)), 0);
+          a.cmp(abi.value.r8(), 0);
         else
-          a.cmp(asmjit::x86::dword_ptr(abi.regs, static_cast<std::int32_t>(kOffValueRegister)), 0);
+          a.cmp(abi.value.r32(), 0);
       }
 
       EmitRelation(a, RelationTestedBy(opcode), taken);
@@ -599,6 +1199,8 @@ namespace base::asjit {
 
     if (func == nullptr)
       return result;
+
+    OptimizeByteCode(func);
 
     AngelScript::asUINT length_dwords = 0;
     const auto* byte_code = func->GetByteCode(&length_dwords);
@@ -721,8 +1323,34 @@ namespace base::asjit {
       block.label = a.new_label();
     }
 
-    const Emitter::Abi abi{reg::kRegs, reg::kStackPointer, reg::kFramePointer};
+    const auto promotion = AnalyzePromotion(blob, length, needs_string_registers);
+
+    Emitter::Abi abi{reg::kRegs, reg::kStackPointer, reg::kFramePointer, reg::kValueRegister};
+    abi.promoted = promotion.vars.data();
+    abi.promoted_count = promotion.vars.size();
     Emitter emitter(a, abi);
+
+    std::vector<asmjit::x86::Gp> saved_registers;
+    const auto add_saved = [&](const asmjit::x86::Gp& reg) {
+      for (const auto& present : saved_registers) {
+        if (present == reg)
+          return;
+      }
+      saved_registers.push_back(reg);
+    };
+    if (needs_string_registers) {
+      add_saved(asmjit::x86::rdi);
+      add_saved(asmjit::x86::rsi);
+    }
+    std::vector<asmjit::x86::Vec> saved_xmms;
+    for (const auto& promoted : promotion.vars) {
+      if (promoted.is_volatile)
+        continue;
+      if (promoted.is_xmm)
+        saved_xmms.push_back(promoted.vec);
+      else
+        add_saved(promoted.reg);
+    }
 
     // The prologue. The VM enters here with the register block in rcx and the block to run in rdx,
     // and `programPointer` left pointing at the asBC_JitEntry rather than at anything executable -
@@ -752,14 +1380,56 @@ namespace base::asjit {
     a.push(asmjit::x86::rbx);
     a.push(asmjit::x86::r12);
     a.push(asmjit::x86::r13);
-    if (needs_string_registers) {
-      a.push(asmjit::x86::rdi);
-      a.push(asmjit::x86::rsi);
+    a.push(reg::kValueRegister);
+    for (const auto& saved : saved_registers)
+      a.push(saved);
+    // The VM calls in eight bytes off a sixteen-byte boundary, so an even number of pushes needs a pad.
+    const bool stack_pad = ((4 + saved_registers.size()) % 2) == 0;
+    if (stack_pad)
+      a.sub(asmjit::x86::rsp, 8);
+    const std::int32_t xmm_save_size = static_cast<std::int32_t>(saved_xmms.size() * 16);
+    if (xmm_save_size > 0) {
+      a.sub(asmjit::x86::rsp, xmm_save_size);
+      for (std::size_t i = 0; i < saved_xmms.size(); ++i)
+        a.movdqu(asmjit::x86::dword_ptr(asmjit::x86::rsp, static_cast<std::int32_t>(i * 16)), saved_xmms[i]);
     }
+    // Keep the 32-byte home area reserved for the whole function so call sites do not bracket every
+    // helper or native call with a sub/add pair.
+    a.sub(asmjit::x86::rsp, 32);
     a.mov(reg::kRegs, kArgRegs);
     a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
     a.mov(reg::kFramePointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackFramePointer)));
+    a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+    for (const auto& promoted : promotion.vars) {
+      const auto disp = -promoted.var * static_cast<std::int32_t>(kDwordSize);
+      if (promoted.is_xmm) {
+        if (promoted.width == 4)
+          a.movss(promoted.vec, asmjit::x86::dword_ptr(reg::kFramePointer, disp));
+        else
+          a.movsd(promoted.vec, asmjit::x86::qword_ptr(reg::kFramePointer, disp));
+      } else if (promoted.width == 4) {
+        a.mov(promoted.reg.r32(), asmjit::x86::dword_ptr(reg::kFramePointer, disp));
+      } else {
+        a.mov(promoted.reg, asmjit::x86::qword_ptr(reg::kFramePointer, disp));
+      }
+    }
     a.jmp(kArgJitEntry);
+
+    const auto flush_promoted = [&]() {
+      for (const auto& promoted : promotion.vars) {
+        const auto disp = -promoted.var * static_cast<std::int32_t>(kDwordSize);
+        if (promoted.is_xmm) {
+          if (promoted.width == 4)
+            a.movss(asmjit::x86::dword_ptr(reg::kFramePointer, disp), promoted.vec);
+          else
+            a.movsd(asmjit::x86::qword_ptr(reg::kFramePointer, disp), promoted.vec);
+        } else if (promoted.width == 4) {
+          a.mov(asmjit::x86::dword_ptr(reg::kFramePointer, disp), promoted.reg.r32());
+        } else {
+          a.mov(asmjit::x86::qword_ptr(reg::kFramePointer, disp), promoted.reg);
+        }
+      }
+    };
 
     // Every instruction that ends up inside a block of native code goes through here, so that the
     // total and the per-opcode histogram cannot disagree about what was translated.
@@ -777,36 +1447,31 @@ namespace base::asjit {
     // popping corrupts the return address and popping without pushing corrupts two of the caller's
     // registers, and both are silent.
     const auto emit_epilogue = [&]() {
-      if (needs_string_registers) {
-        a.pop(asmjit::x86::rsi);
-        a.pop(asmjit::x86::rdi);
+      a.add(asmjit::x86::rsp, 32);
+      if (xmm_save_size > 0) {
+        for (std::size_t i = 0; i < saved_xmms.size(); ++i)
+          a.movdqu(saved_xmms[i], asmjit::x86::dword_ptr(asmjit::x86::rsp, static_cast<std::int32_t>(i * 16)));
+        a.add(asmjit::x86::rsp, xmm_save_size);
       }
+      if (stack_pad)
+        a.add(asmjit::x86::rsp, 8);
+      for (std::size_t i = saved_registers.size(); i-- > 0;)
+        a.pop(saved_registers[i]);
+      a.pop(reg::kValueRegister);
       a.pop(asmjit::x86::r13);
       a.pop(asmjit::x86::r12);
       a.pop(asmjit::x86::rbx);
       a.ret();
     };
 
+    // Every exit shares one out-of-line epilogue: a site loads the resume address and jumps there.
+    // Keeping the register publishes and flushes in one place keeps the per-statement suspend stubs
+    // tiny and keeps the hot code compact.
+    const asmjit::Label shared_exit = a.new_label();
     const auto emit_exit = [&](std::int64_t resume_dwords) {
       const auto resume = blob_address + static_cast<std::uintptr_t>(resume_dwords) * sizeof(ByteCode);
       a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(resume)));
-      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffProgramPointer)), asmjit::x86::rax);
-      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)), reg::kStackPointer);
-      // Two of the three fields are published and the third is not, and the asymmetry is the whole
-      // point rather than an oversight.
-      //
-      // Nothing assigns the frame pointer. The prologue loads it from the register block at every
-      // entry and no translation writes it - neither in this file, where it appears only as a base for
-      // a frame-relative operand, nor in the emitter, which reads it the same way. So within an entry
-      // the native copy and the field cannot disagree, and storing it here would write back the value
-      // that is already there: a store and four bytes of encoding at every exit, on a path a hand-off
-      // spends a large share of its instructions in. Measured over the benchmark, dropping it takes
-      // 12228 bytes off the 82 compiled functions and leaves every one of them smaller.
-      //
-      // The stack pointer is the case this reasoning does not cover: the emitter moves it in fourteen
-      // places, and those moves are in registers with the exit being what carries them back out. It
-      // stays, and so does the copy in `publish_registers` below, for the same reason.
-      emit_epilogue();
+      a.jmp(shared_exit);
     };
 
     // The block that will be emitted immediately after the one being emitted, or kNoFallThrough when
@@ -875,6 +1540,7 @@ namespace base::asjit {
       a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(instruction)));
       a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffProgramPointer)), asmjit::x86::rax);
       a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)), reg::kStackPointer);
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)), reg::kValueRegister);
       // The frame pointer is not among them, for the reason `emit_exit` gives: nothing assigns it, so
       // the field already holds what a store here would put in it.
     };
@@ -905,9 +1571,7 @@ namespace base::asjit {
     // thirty-two is a multiple of sixteen.
     const auto call_native = [&](std::uintptr_t target) {
       a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(target)));
-      a.sub(asmjit::x86::rsp, 32);
       a.call(asmjit::x86::rax);
-      a.add(asmjit::x86::rsp, 32);
     };
 
     // Ends the block at `resume_dwords` if the engine code the instruction just ran left the context
@@ -943,6 +1607,8 @@ namespace base::asjit {
     // is the one difference between these and the fault exits - the instruction that bailed has
     // already had its effect, so the interpreter must not see it twice.
     std::vector<std::pair<asmjit::Label, std::uint32_t>> suspend_stubs;
+    std::vector<asmjit::Label> call_handback_stubs;
+    std::vector<std::pair<asmjit::Label, std::uint32_t>> call_interpreter_stubs;
 
     const auto bail_if_suspend = [&](std::int64_t resume_dwords) {
       asmjit::Label quit = a.new_label();
@@ -1112,6 +1778,8 @@ namespace base::asjit {
           // The interpreter's own handler does exactly this: it sets `asEXECUTION_FINISHED` and
           // returns, and the VM stops before dispatching anything else.
           if (options.translate_returns) {
+            a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)), reg::kValueRegister);
+            flush_promoted();
             a.mov(asmjit::x86::rcx, reg::kRegs);
             a.mov(asmjit::x86::edx, asmjit::Imm(ins.sword0()));
             call_native(reinterpret_cast<std::uintptr_t>(&runtime::ReturnFromScriptFunction));
@@ -1190,12 +1858,21 @@ namespace base::asjit {
               ins.opcode() == AngelScript::asBC_CALLINTF ? &runtime::EnterInterfaceMethod
                                                          : &runtime::EnterScriptFunction));
 
-          emit_epilogue();
+          // The helper reports true when the callee ran to completion natively and popped its own
+          // frame. In that case the caller resumes right here; otherwise the callee frame is current
+          // and the caller leaves through a bare epilogue so the VM continues in the callee.
+          asmjit::Label hand_back = a.new_label();
+          a.test(asmjit::x86::al, asmjit::x86::al);
+          a.je(hand_back);
+          call_handback_stubs.push_back(hand_back);
+
+          a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+          a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
 
           block.emitted = true;
           count_translated(ins.opcode());
-          terminated = true;
-          break;
+          pc = static_cast<std::uint32_t>(next);
+          continue;
         }
 
         if (ins.opcode() == AngelScript::asBC_CallPtr) {
@@ -1224,21 +1901,28 @@ namespace base::asjit {
           a.mov(asmjit::x86::edx, asmjit::Imm(ins.sword0()));
           call_native(reinterpret_cast<std::uintptr_t>(&runtime::EnterFunctionPointer));
 
-          // The callee is current on the success path, so this exit publishes nothing, for the reason
-          // the call translations give: the registers now describe a frame that is not this one.
-          const auto hand_back = a.new_label();
+          // 0: hand back to the interpreter at this instruction; 1: the callee frame is current, so
+          // leave through a bare epilogue; 2: the call completed and the caller continues here.
+          const auto hand_back_interpreter = a.new_label();
+          const auto callee_current = a.new_label();
+          const auto continue_caller = a.new_label();
+          a.cmp(asmjit::x86::al, asmjit::Imm(2));
+          a.je(continue_caller);
           a.test(asmjit::x86::al, asmjit::x86::al);
-          a.je(hand_back);
+          a.je(hand_back_interpreter);
+          a.jmp(callee_current);
+          call_interpreter_stubs.emplace_back(hand_back_interpreter, pc);
+          call_handback_stubs.push_back(callee_current);
 
-          emit_epilogue();
-
-          a.bind(hand_back);
-          emit_exit(pc);
+          a.bind(continue_caller);
+          a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+          a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+          bail_if_suspend(next);
 
           block.emitted = true;
           count_translated(ins.opcode());
-          terminated = true;
-          break;
+          pc = static_cast<std::uint32_t>(next);
+          continue;
         }
 
         // `asBC_Thiscall1` joins this case behind `Options::translate_object_method_calls`, off by
@@ -1289,14 +1973,17 @@ namespace base::asjit {
           // at the next statement anyway.
           publish_registers(pc);
 
-          // The two arguments are the register block and the id the instruction carries.
-          a.mov(asmjit::x86::rcx, reg::kRegs);
-          a.mov(asmjit::x86::edx, asmjit::Imm(static_cast<std::int32_t>(ins.integer())));
-          call_native(reinterpret_cast<std::uintptr_t>(&runtime::InvokeSystemFunction));
+          // Call the engine's marshaller directly: ecx is the function id and rdx the context, which
+          // regs->ctx publishes. The return value is the number of stack dwords the call consumed.
+          a.mov(asmjit::x86::ecx, asmjit::Imm(static_cast<std::int32_t>(ins.integer())));
+          a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+          call_native(reinterpret_cast<std::uintptr_t>(&AngelScript::CallSystemFunction));
 
-          // The helper advanced the published stack pointer by the size the arguments occupied; the
-          // native copy is reloaded from it, since the block goes on using that one.
-          a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+          // Advance the byte stack pointer by the returned dword count and reload the cached value
+          // register, which the engine writes the return value into.
+          a.cdqe();
+          a.lea(reg::kStackPointer, asmjit::x86::ptr(reg::kStackPointer, asmjit::x86::rax, 2));
+          a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
 
           bail_if_suspend(next);
 
@@ -1342,12 +2029,18 @@ namespace base::asjit {
             a.mov(asmjit::x86::r9d, asmjit::Imm(static_cast<std::int32_t>(ins.dwordAfterPointer())));
             call_native(reinterpret_cast<std::uintptr_t>(&runtime::AllocateScriptObject));
 
-            emit_epilogue();
+            asmjit::Label hand_back = a.new_label();
+            a.test(asmjit::x86::al, asmjit::x86::al);
+            a.je(hand_back);
+            call_handback_stubs.push_back(hand_back);
+
+            a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+            a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
 
             block.emitted = true;
             count_translated(ins.opcode());
-            terminated = true;
-            break;
+            pc = static_cast<std::uint32_t>(next);
+            continue;
           }
 
           if (object_type != nullptr) {
@@ -1367,6 +2060,7 @@ namespace base::asjit {
             // movements the native copy of the stack pointer is out of step with until it is reloaded.
             // The block goes on using the native copy, so that is the one that has to be corrected.
             a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+            a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
 
             // One test covers both of the interpreter's, exactly as it does after a call: the
             // suspension this cannot see is the VM's to take at the next point it checks for one, and
@@ -1421,13 +2115,21 @@ namespace base::asjit {
 
           publish_registers(pc);
 
-          a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
-          a.mov(asmjit::x86::rdx, asmjit::x86::r10);
-          a.mov(asmjit::x86::r8, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
-          call_native(reinterpret_cast<std::uintptr_t>(&runtime::ReleaseObject));
+          const auto object_flags = object_type->GetFlags();
+          if ((object_flags & AngelScript::asOBJ_SCRIPT_OBJECT) != 0 &&
+              (object_flags & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
+            a.mov(asmjit::x86::rcx, asmjit::x86::r10);
+            call_native(reinterpret_cast<std::uintptr_t>(&runtime::ReleaseScriptHandle));
+          } else {
+            a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
+            a.mov(asmjit::x86::rdx, asmjit::x86::r10);
+            a.mov(asmjit::x86::r8, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
+            call_native(reinterpret_cast<std::uintptr_t>(&runtime::ReleaseObject));
+          }
 
           // Cleared *after* the release and never before: the release is what needs the pointer, and
           // a hand-off must not find the variable still holding an object that has just been freed.
+          a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
           a.mov(slot, asmjit::Imm(0));
 
           bail_if_suspend(next);
@@ -1464,18 +2166,27 @@ namespace base::asjit {
             a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(reg::kStackPointer));
           }
 
-          if ((object_type->GetFlags() & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
+          const auto object_flags = object_type->GetFlags();
+          if ((object_flags & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
             publish_registers(pc);
 
             // The destination address, the source pointer and the type. The store back into the
             // destination is the helper's last act and is not repeated here - it has to follow both
             // reference count updates, which is the one ordering detail that is not obvious from the
             // bytecode and is why the two are not separate helpers.
-            a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
-            a.mov(asmjit::x86::rdx, asmjit::x86::r10);
-            a.mov(asmjit::x86::r8, asmjit::x86::r11);
-            a.mov(asmjit::x86::r9, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
-            call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignHandle));
+            if ((object_flags & AngelScript::asOBJ_SCRIPT_OBJECT) != 0) {
+              a.mov(asmjit::x86::rcx, asmjit::x86::r10);
+              a.mov(asmjit::x86::rdx, asmjit::x86::r11);
+              call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignScriptHandle));
+            } else {
+              a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
+              a.mov(asmjit::x86::rdx, asmjit::x86::r10);
+              a.mov(asmjit::x86::r8, asmjit::x86::r11);
+              a.mov(asmjit::x86::r9, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
+              call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignHandle));
+            }
+
+            a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
 
             bail_if_suspend(next);
           } else {
@@ -1516,9 +2227,11 @@ namespace base::asjit {
           // registers afterwards describe a frame that is not this one.
           publish_registers(pc);
 
+          const auto* target_type = reinterpret_cast<AngelScript::asIScriptEngine*>(engine_address)
+                                        ->GetTypeInfoById(static_cast<int>(ins.dword()));
           a.mov(asmjit::x86::rcx, reg::kRegs);
           a.mov(asmjit::x86::rdx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
-          a.mov(asmjit::x86::r8d, asmjit::Imm(static_cast<std::int32_t>(ins.dword())));
+          a.mov(asmjit::x86::r8, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(target_type))));
           call_native(reinterpret_cast<std::uintptr_t>(&runtime::CastHandle));
 
           // The helper advanced the published stack pointer past the slot it read the operand from, so
@@ -1641,6 +2354,76 @@ namespace base::asjit {
           break;
         }
 
+        // Constant folding of an immediately preceding SetV4/SetV8 into the next instruction. The
+        // bytecode compiler materializes shift counts and some immediates into a temporary because
+        // the instruction set has no immediate shift form; folding them here removes the store and
+        // the count load without touching the original bytecode layout.
+        if ((ins.opcode() == AngelScript::asBC_SetV4 || ins.opcode() == AngelScript::asBC_SetV8) &&
+            next < length && blocks.find(static_cast<std::uint32_t>(next)) == blocks.end()) {
+          const Instruction follower(blob + next);
+          const auto follower_size = follower.size();
+          if (follower_size != 0 && next + follower_size <= length) {
+            const bool is_wide_set = ins.opcode() == AngelScript::asBC_SetV8;
+            bool folded = false;
+            if (!is_wide_set && ins.opcode() == AngelScript::asBC_SetV4) {
+              if ((follower.opcode() == AngelScript::asBC_BSLL ||
+                   follower.opcode() == AngelScript::asBC_BSRL ||
+                   follower.opcode() == AngelScript::asBC_BSRA) &&
+                  follower.var2() == ins.var0()) {
+                if (follower.var0() != ins.var0())
+                  emitter.FoldStore32(ins.var0(), ins.dword());
+                unsigned id = asmjit::x86::Inst::kIdShl;
+                if (follower.opcode() == AngelScript::asBC_BSRL)
+                  id = asmjit::x86::Inst::kIdShr;
+                else if (follower.opcode() == AngelScript::asBC_BSRA)
+                  id = asmjit::x86::Inst::kIdSar;
+                emitter.FoldShift32(id, follower.var0(), follower.var1(),
+                                    static_cast<std::int32_t>(ins.dword()));
+                folded = true;
+              } else if ((follower.opcode() == AngelScript::asBC_ADDIi ||
+                          follower.opcode() == AngelScript::asBC_SUBIi ||
+                          follower.opcode() == AngelScript::asBC_MULIi) &&
+                         follower.var1() == ins.var0()) {
+                std::uint32_t folded_value = ins.dword();
+                const auto constant = static_cast<std::uint32_t>(follower.integerAfterWords());
+                if (follower.opcode() == AngelScript::asBC_ADDIi)
+                  folded_value += constant;
+                else if (follower.opcode() == AngelScript::asBC_SUBIi)
+                  folded_value -= constant;
+                else
+                  folded_value *= constant;
+                if (follower.var0() != ins.var0())
+                  emitter.FoldStore32(ins.var0(), ins.dword());
+                emitter.FoldStore32(follower.var0(), folded_value);
+                folded = true;
+              }
+            } else if (is_wide_set) {
+              if ((follower.opcode() == AngelScript::asBC_BSLL64 ||
+                   follower.opcode() == AngelScript::asBC_BSRL64 ||
+                   follower.opcode() == AngelScript::asBC_BSRA64) &&
+                  follower.var2() == ins.var0()) {
+                if (follower.var0() != ins.var0())
+                  emitter.FoldStore64(ins.var0(), ins.qword());
+                unsigned id = asmjit::x86::Inst::kIdShl;
+                if (follower.opcode() == AngelScript::asBC_BSRL64)
+                  id = asmjit::x86::Inst::kIdShr;
+                else if (follower.opcode() == AngelScript::asBC_BSRA64)
+                  id = asmjit::x86::Inst::kIdSar;
+                emitter.FoldShift64(id, follower.var0(), follower.var1(),
+                                    static_cast<std::int32_t>(ins.qword() & 63));
+                folded = true;
+              }
+            }
+            if (folded) {
+              block.emitted = true;
+              count_translated(ins.opcode());
+              count_translated(follower.opcode());
+              pc = static_cast<std::uint32_t>(next + follower_size);
+              continue;
+            }
+          }
+        }
+
         // A comparison immediately followed by the conditional branch that tests it needs neither the
         // -1/0/1 materialisation nor the value-register store when nothing past the branch reads it.
         if (IsFusibleCompare(ins.opcode()) && next < length &&
@@ -1652,12 +2435,19 @@ namespace base::asjit {
             const std::int64_t target_dwords = after_branch + branch.displacement();
             if (!ValueRegisterLiveAt(value_register_liveness, target_dwords, length) &&
                 !ValueRegisterLiveAt(value_register_liveness, after_branch, length)) {
-              EmitDirectCompare(a, abi.fp, ins);
               const auto relation = RelationTestedBy(branch.opcode());
-              const bool unsigned_compare = IsUnsignedCompare(ins.opcode());
-              emit_conditional_transfer(target_dwords, after_branch, [&](const asmjit::Label& destination) {
-                EmitDirectRelation(a, relation, unsigned_compare, destination);
-              });
+              if (IsFloatCompare(ins.opcode())) {
+                EmitDirectFloatCompare(a, abi, ins);
+                emit_conditional_transfer(target_dwords, after_branch, [&](const asmjit::Label& destination) {
+                  EmitDirectFloatRelation(a, relation, destination);
+                });
+              } else {
+                EmitDirectCompare(a, abi, ins);
+                const bool unsigned_compare = IsUnsignedCompare(ins.opcode());
+                emit_conditional_transfer(target_dwords, after_branch, [&](const asmjit::Label& destination) {
+                  EmitDirectRelation(a, relation, unsigned_compare, destination);
+                });
+              }
 
               block.emitted = true;
               count_translated(ins.opcode());
@@ -1744,6 +2534,24 @@ namespace base::asjit {
       a.bind(label);
       emit_exit(stub_pc);
     }
+
+    for (const auto& [label, stub_pc] : call_interpreter_stubs) {
+      a.bind(label);
+      emit_exit(stub_pc);
+    }
+
+    for (const auto& label : call_handback_stubs) {
+      a.bind(label);
+      flush_promoted();
+      emit_epilogue();
+    }
+
+    a.bind(shared_exit);
+    a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffProgramPointer)), asmjit::x86::rax);
+    a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)), reg::kStackPointer);
+    a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)), reg::kValueRegister);
+    flush_promoted();
+    emit_epilogue();
 
     // Every label has been bound by this point - the exits by the loops above, every other label by
     // the instruction that made it - so nothing a branch was waiting on is still waiting. A fixup
