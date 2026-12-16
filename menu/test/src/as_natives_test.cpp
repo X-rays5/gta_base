@@ -6,6 +6,11 @@
 
 #include <angelscript.h>
 
+// The menu's headers are written against its precompiled header and reach StatusOr through it, so the
+// base-common headers go first, as the other tests here do.
+#include <base-common/logging/logging_macro.hpp>
+#include <base-common/util/result.hpp>
+
 #include "../../src/as/util/as_bind.hpp"
 #include "../../src/as/util/as_generate_predefined.hpp"
 #include "../../src/as/bindings/as_native_types.hpp"

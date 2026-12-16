@@ -15,13 +15,13 @@
 #include <type_traits>
 #include <unordered_map>
 
-#include "../../src/game/blip.hpp"
-#include "../../src/game/entity.hpp"
-#include "../../src/game/handles.hpp"
+#include "../../src/game/native_types/blip.hpp"
+#include "../../src/game/native_types/entity.hpp"
+#include "../../src/game/native_types/handles.hpp"
 #include "../../src/game/native_types.hpp"
-#include "../../src/game/ped.hpp"
-#include "../../src/game/player.hpp"
-#include "../../src/game/vehicle.hpp"
+#include "../../src/game/native_types/ped.hpp"
+#include "../../src/game/native_types/player.hpp"
+#include "../../src/game/native_types/vehicle.hpp"
 
 namespace game = base::menu::game;
 
