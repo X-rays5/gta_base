@@ -509,6 +509,48 @@ namespace base::asjit {
   }
 
   void Emitter::FoldBitwise32(unsigned inst_id, std::int32_t dst, std::int32_t src, std::uint32_t imm) {
+    if (inst_id == asmjit::x86::Inst::kIdAnd) {
+      if (imm == 0) {
+        a_.mov(kScratch32, asmjit::Imm(0));
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+        return;
+      }
+      if (imm == 0xFFFFFFFFu) {
+        FoldCopyVar32(dst, src);
+        return;
+      }
+    } else if (inst_id == asmjit::x86::Inst::kIdOr) {
+      if (imm == 0) {
+        FoldCopyVar32(dst, src);
+        return;
+      }
+      if (imm == 0xFFFFFFFFu) {
+        a_.mov(kScratch32, asmjit::Imm(-1));
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+        return;
+      }
+    } else if (inst_id == asmjit::x86::Inst::kIdXor) {
+      if (imm == 0) {
+        FoldCopyVar32(dst, src);
+        return;
+      }
+      if (imm == 0xFFFFFFFFu) {
+        if (const auto* dst_promoted = Promoted(dst); dst_promoted != nullptr && !dst_promoted->is_xmm) {
+          if (dst != src)
+            a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), VarOp32(src));
+          a_.emit(asmjit::x86::Inst::kIdNot, VarOp32(dst));
+          return;
+        }
+        if (dst == src) {
+          a_.emit(asmjit::x86::Inst::kIdNot, VarOp32(dst));
+          return;
+        }
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(src));
+        a_.emit(asmjit::x86::Inst::kIdNot, kScratch32);
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+        return;
+      }
+    }
     if (const auto* dst_promoted = Promoted(dst); dst_promoted != nullptr && !dst_promoted->is_xmm) {
       if (dst != src)
         a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), VarOp32(src));
@@ -525,6 +567,48 @@ namespace base::asjit {
   }
 
   void Emitter::FoldBitwise64(unsigned inst_id, std::int32_t dst, std::int32_t src, std::uint64_t imm) {
+    if (inst_id == asmjit::x86::Inst::kIdAnd) {
+      if (imm == 0) {
+        a_.mov(kScratch64, asmjit::Imm(0));
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), kScratch64);
+        return;
+      }
+      if (imm == ~std::uint64_t{0}) {
+        FoldCopyVar64(dst, src);
+        return;
+      }
+    } else if (inst_id == asmjit::x86::Inst::kIdOr) {
+      if (imm == 0) {
+        FoldCopyVar64(dst, src);
+        return;
+      }
+      if (imm == ~std::uint64_t{0}) {
+        a_.mov(kScratch64, asmjit::Imm(static_cast<std::int64_t>(-1)));
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), kScratch64);
+        return;
+      }
+    } else if (inst_id == asmjit::x86::Inst::kIdXor) {
+      if (imm == 0) {
+        FoldCopyVar64(dst, src);
+        return;
+      }
+      if (imm == ~std::uint64_t{0}) {
+        if (const auto* dst_promoted = Promoted(dst); dst_promoted != nullptr && !dst_promoted->is_xmm) {
+          if (dst != src)
+            a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), VarOp64(src));
+          a_.emit(asmjit::x86::Inst::kIdNot, VarOp64(dst));
+          return;
+        }
+        if (dst == src) {
+          a_.emit(asmjit::x86::Inst::kIdNot, VarOp64(dst));
+          return;
+        }
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(src));
+        a_.emit(asmjit::x86::Inst::kIdNot, kScratch64);
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), kScratch64);
+        return;
+      }
+    }
     const auto signed_imm = static_cast<std::int64_t>(imm);
     const bool fits_imm32 = signed_imm >= std::numeric_limits<std::int32_t>::min() &&
                             signed_imm <= std::numeric_limits<std::int32_t>::max();
@@ -695,6 +779,10 @@ namespace base::asjit {
   }
 
   void Emitter::FoldAddSubImmediate32(std::int32_t dst, std::int32_t src, std::int32_t imm, bool add) {
+    if (imm == 0) {
+      FoldCopyVar32(dst, src);
+      return;
+    }
     const unsigned id = add ? asmjit::x86::Inst::kIdAdd : asmjit::x86::Inst::kIdSub;
     const auto* dst_promoted = Promoted(dst);
     const bool dst_is_gpr = dst_promoted != nullptr && !dst_promoted->is_xmm;
@@ -767,6 +855,10 @@ namespace base::asjit {
   }
 
   void Emitter::FoldAddSubImmediate64(std::int32_t dst, std::int32_t src, std::int64_t imm, bool add) {
+    if (imm == 0) {
+      FoldCopyVar64(dst, src);
+      return;
+    }
     const unsigned id = add ? asmjit::x86::Inst::kIdAdd : asmjit::x86::Inst::kIdSub;
     const bool fits_imm32 = imm >= std::numeric_limits<std::int32_t>::min() &&
                             imm <= std::numeric_limits<std::int32_t>::max();

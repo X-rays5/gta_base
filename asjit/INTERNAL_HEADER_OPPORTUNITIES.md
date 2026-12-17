@@ -4,13 +4,15 @@ The internal headers under the vendored AngelScript source tree are now allowed 
 (private include path from `vendor/angelscript.cmake`). The following were the largest
 opportunities identified before that change; status notes record what has since been implemented.
 
-Implemented so far: direct Win64 system-call marshalling for `CALLSYS`/`Thiscall1` (section 2),
-inline script call frames and native-to-native calls for `CALL` and virtual `CALLINTF` (section 1),
+Implemented so far: direct Win64 system-call marshalling for `CALLSYS`/`Thiscall1` with fused
+argument loads up to five integer/floating-point arguments (section 2), inline script call frames
+and native-to-native calls for `CALL`, virtual `CALLINTF`, and bound-delegate `CallPtr` (section 1),
 inline `RET` frame pop, inline `SUSPEND`/line-callback handling with strict and fast block variants,
-context-flag post-call checks (section 5), length-changing inlining and 4x loop unrolling with
-bytecode reference rebalancing (section 4), CFG liveness/copy coalescing/dead-store elimination,
-and inline script-object addref/release fast paths including simple last-reference destruction
-(section 3). The remaining bullets are still open.
+context-flag post-call checks (section 5), length-changing inlining and 4x loop unrolling for both
+canonical counted loops and branch-carrying/unconditional-back-edge loops with bytecode reference
+rebalancing (section 4), CFG liveness/copy coalescing/dead-store elimination, per-function
+heap-variable metadata in the code header, and inline script-object addref/release fast paths
+including simple last-reference destruction (section 3). The remaining bullets are still open.
 
 ## 1. Inline script call frames and a native-to-native calling convention
 
@@ -62,7 +64,8 @@ Using `as_scriptobject.h`, `as_objecttype.h`, and `as_callfunc.h`:
   `handle_guards`, `handle_conversion`, `cast_heavy`, and object constructors/destructors.
 - Use `asCObjectType::beh` (`addref`, `release`, `construct`, `destruct`, `copy`, `factory`) and
   `asSTypeBehaviour` to inline `ALLOC`, `FREE`, `COPY`, value-type copy construction and destructor
-  calls, and to emit direct `ScriptObject_Construct` sequences.
+  calls, and to emit direct `ScriptObject_Construct` sequences. Constructor frame setup has an
+  inline helper fast path and last-reference destruction is inlined for simple script classes.
   *Implemented: script-object addref/release fast path is inlined in `REFCPY`/`FREE` and used by the
   runtime helpers, and the last reference of a simple script class (no destructor, object/funcdef
   properties, GC or weakref/user-data extra) is destroyed inline; constructor frame setup has a
@@ -81,9 +84,10 @@ Using `as_bytecode.h` and `as_scriptfunction.h` (`asCByteCode`, `asCScriptFuncti
   line cues, and exception tables.
   *Implemented: a length-changing bytecode rewriter rebuilds branch displacements, line/obj-info
   positions, variable slots and stack requirements, used for scalar/reference function inlining and
-  4x counted loop unrolling, with reference-count rebalancing for duplicated/removed reference-owning
-  instructions. CFG liveness, copy coalescing, dead-store elimination and jump threading are in the
-  optimizer; full global constant propagation, CSE, LICM, tail calls and profile layout remain open.*
+  4x unrolling of counted loops and branch-carrying/unconditional-back-edge loops, with
+  reference-count rebalancing for duplicated/removed reference-owning instructions. CFG liveness,
+  copy coalescing, dead-store elimination and jump threading are in the optimizer; full global
+  constant propagation, CSE, LICM, tail calls and profile layout remain open.*
 - This enables real CFG optimization: global constant propagation, copy propagation, dead-code
   elimination, common-subexpression elimination, loop-invariant code motion, strength reduction
   across blocks, instruction fusion, hot/cold block layout, and branch inversion based on profile
@@ -113,6 +117,11 @@ Using `as_scriptfunction.h`, `as_scriptengine.h`, and module data:
 - Access engine function tables, module generation/state and `scriptData->jitFunction` directly to
   cache function-id lookups and JIT entry pointers per call site with proper invalidation on module
   discard/recycle. This avoids per-call `GetScriptFunction(id)` and `GetJITFunction()` virtual calls.
+  *Implemented for `CallPtr`: script function pointers and delegates to virtual methods resolve the
+  target and build its frame inline; per-site caching for `CALL`/interface calls remains open.*
+- A per-function heap-variable presence flag is stored in the code header and read by the fast
+  call paths from the callee `jitFunction` pointer, avoiding `ClearHeapVariables` calls on functions
+  whose variable table contains only scalars/arguments.
 - Emit lightweight lazy-compilation trampolines and tie them into engine module lifecycle and JIT
   cleanup, reducing module build cost without fragile bytecode patching, while keeping correctness
   when modules are discarded or functions are recompiled.

@@ -1538,6 +1538,14 @@ namespace base::asjit {
         static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptObject, objType));
     inline constexpr std::int32_t kOffObjectTypeVFT =
         static_cast<std::int32_t>(asOFFSET(AngelScript::asCObjectType, virtualFunctionTable));
+    inline constexpr std::int32_t kOffScriptFunctionObjForDelegate =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction, objForDelegate));
+    inline constexpr std::int32_t kOffScriptFunctionFuncForDelegate =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction, funcForDelegate));
+    inline constexpr std::int32_t kOffScriptFunctionVfTableIdx =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction, vfTableIdx));
+    inline constexpr std::int32_t kCodeMetadataOffset = 5;
+    inline constexpr std::uint8_t kCodeMetaHasHeapVariables = 1u;
 
     // Out-of-line so the emitted code can call the engine's own line-callback dispatch by address.
     void InvokeLineCallback(AngelScript::asCContext* context) {
@@ -1679,6 +1687,20 @@ namespace base::asjit {
     TransformByteCode(func);
     OptimizeByteCode(func);
     SynchronizeByteCodeReferences(func, original_code.data(), static_cast<AngelScript::asUINT>(original_code.size()));
+
+    bool has_heap_variables = false;
+    if (auto* script_func = static_cast<AngelScript::asCScriptFunction*>(func);
+        script_func->scriptData != nullptr) {
+      const auto& variables = script_func->scriptData->variables;
+      for (AngelScript::asUINT i = 0; i < variables.GetLength(); ++i) {
+        const auto* var = variables[i];
+        if (var->stackOffset > 0 && var->onHeap &&
+            (var->type.IsObject() || var->type.IsFuncdef())) {
+          has_heap_variables = true;
+          break;
+        }
+      }
+    }
 
     AngelScript::asUINT length_dwords = 0;
     const auto* byte_code = func->GetByteCode(&length_dwords);
@@ -1943,47 +1965,68 @@ namespace base::asjit {
     // remainder translation makes is entered the way its own ABI requires. A fourth unconditional
     // push would break that, and the failure would be in the callee's vector code rather than here.
     const asmjit::Label prologue_label = a.new_label();
-    a.bind(prologue_label);
-    a.push(asmjit::x86::rbx);
-    a.push(asmjit::x86::r12);
-    a.push(asmjit::x86::r13);
-    a.push(reg::kValueRegister);
-    for (std::size_t i = 0; i < saved_register_count; ++i)
-      a.push(saved_registers[i]);
+    const asmjit::Label self_prologue_label = a.new_label();
     // The VM calls in eight bytes off a sixteen-byte boundary, so an even number of pushes needs a pad.
     const bool stack_pad = ((4 + saved_register_count) % 2) == 0;
     const std::int32_t home_and_pad = stack_pad ? 40 : 32;
     const std::int32_t xmm_save_size = static_cast<std::int32_t>(saved_xmm_count * 16);
-    if (xmm_save_size > 0) {
-      a.sub(asmjit::x86::rsp, xmm_save_size);
-      for (std::size_t i = 0; i < saved_xmm_count; ++i)
-        a.movdqu(asmjit::x86::dword_ptr(asmjit::x86::rsp, static_cast<std::int32_t>(i * 16)), saved_xmms[i]);
-    }
-    // Keep the 32-byte home area reserved for the whole function so call sites do not bracket every
-    // helper or native call with a sub/add pair. Any alignment padding folds into the same frame.
-    a.sub(asmjit::x86::rsp, home_and_pad);
+    const auto emit_prologue_saves = [&]() {
+      a.push(asmjit::x86::rbx);
+      a.push(asmjit::x86::r12);
+      a.push(asmjit::x86::r13);
+      a.push(reg::kValueRegister);
+      for (std::size_t i = 0; i < saved_register_count; ++i)
+        a.push(saved_registers[i]);
+      if (xmm_save_size > 0) {
+        a.sub(asmjit::x86::rsp, xmm_save_size);
+        for (std::size_t i = 0; i < saved_xmm_count; ++i)
+          a.movdqu(asmjit::x86::dword_ptr(asmjit::x86::rsp, static_cast<std::int32_t>(i * 16)), saved_xmms[i]);
+      }
+      // Keep the 32-byte home area reserved for the whole function so call sites do not bracket every
+      // helper or native call with a sub/add pair. Any alignment padding folds into the same frame.
+      a.sub(asmjit::x86::rsp, home_and_pad);
+    };
+    const auto emit_load_promoted = [&]() {
+      for (std::size_t i = 0; i < promotion.count; ++i) {
+        const auto& promoted = promotion.vars[i];
+        const auto disp = -promoted.var * static_cast<std::int32_t>(kDwordSize);
+        if (promoted.is_xmm) {
+          if (promoted.width == 4)
+            a.movss(promoted.vec, asmjit::x86::dword_ptr(reg::kFramePointer, disp));
+          else
+            a.movsd(promoted.vec, asmjit::x86::qword_ptr(reg::kFramePointer, disp));
+        } else if (promoted.width == 4) {
+          a.mov(promoted.reg.r32(), asmjit::x86::dword_ptr(reg::kFramePointer, disp));
+        } else {
+          a.mov(promoted.reg, asmjit::x86::qword_ptr(reg::kFramePointer, disp));
+        }
+      }
+    };
+    // Entry trampoline: the VM enters at the base of the allocation, which is a fixed five-byte jump
+    // to the real prologue. The byte after it carries per-function metadata the fast call paths read
+    // from the jitFunction pointer: bit 0 says the function has heap-backed object variables to clear.
+    a.long_().jmp(prologue_label);
+    a.embed_uint8(has_heap_variables ? 1u : 0u);
+    a.bind(prologue_label);
+    emit_prologue_saves();
     a.mov(reg::kRegs, kArgRegs);
     a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
     a.mov(reg::kFramePointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackFramePointer)));
     a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
-    for (std::size_t i = 0; i < promotion.count; ++i) {
-      const auto& promoted = promotion.vars[i];
-      const auto disp = -promoted.var * static_cast<std::int32_t>(kDwordSize);
-      if (promoted.is_xmm) {
-        if (promoted.width == 4)
-          a.movss(promoted.vec, asmjit::x86::dword_ptr(reg::kFramePointer, disp));
-        else
-          a.movsd(promoted.vec, asmjit::x86::qword_ptr(reg::kFramePointer, disp));
-      } else if (promoted.width == 4) {
-        a.mov(promoted.reg.r32(), asmjit::x86::dword_ptr(reg::kFramePointer, disp));
-      } else {
-        a.mov(promoted.reg, asmjit::x86::qword_ptr(reg::kFramePointer, disp));
-      }
-    }
+    emit_load_promoted();
     for (std::size_t i = 0; i < promotion.address_count; ++i) {
       const auto& address = promotion.addresses[i];
       a.mov(address.reg, asmjit::Imm(static_cast<std::uint64_t>(address.address)));
     }
+    a.jmp(kArgJitEntry);
+
+    // Recursive self-calls already run with regs in rbx, the current value register in r14 and static
+    // address registers loaded; save/restore only the frame-dependent state and promoted locals.
+    a.bind(self_prologue_label);
+    emit_prologue_saves();
+    a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+    a.mov(reg::kFramePointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackFramePointer)));
+    emit_load_promoted();
     a.jmp(kArgJitEntry);
 
     // Two native copies of every block are emitted: strict (0) services SUSPEND points individually,
@@ -2418,7 +2461,7 @@ namespace base::asjit {
 
           a.mov(asmjit::x86::rcx, reg::kRegs);
           a.lea(asmjit::x86::rdx, asmjit::x86::ptr(entry_block->dispatch));
-          a.call(prologue_label);
+          a.call(self_prologue_label);
 
           a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
           a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::rsp, 64));
@@ -2437,23 +2480,19 @@ namespace base::asjit {
 
       if (interface_call) {
         // CALLINTF on a virtual script method: object pointer at the top of the script stack, then a
-        // vtable lookup on the object's type.
+        // vtable lookup on the object's type. The type pointer, vtable array and resolved method are
+        // invariants of a live script object/type pair; the object itself is checked because a null
+        // handle is a script-visible exception the interpreter raises from its handler.
         const auto vf_index = descr->vfTableIdx;
         a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(reg::kStackPointer));
         a.test(asmjit::x86::rax, asmjit::x86::rax);
         a.jz(slow);
         a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rax, kOffScriptObjectObjType));
-        a.test(asmjit::x86::rax, asmjit::x86::rax);
-        a.jz(slow);
         a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::rax, kOffObjectTypeVFT + kOffCallStackLength));
         a.cmp(asmjit::x86::ecx, static_cast<std::int32_t>(vf_index));
         a.jbe(slow);
         a.mov(asmjit::x86::r9, asmjit::x86::qword_ptr(asmjit::x86::rax, kOffObjectTypeVFT + kOffCallStackArray));
-        a.test(asmjit::x86::r9, asmjit::x86::r9);
-        a.jz(slow);
         a.mov(asmjit::x86::r8, asmjit::x86::qword_ptr(asmjit::x86::r9, static_cast<std::int32_t>(vf_index) * 8));
-        a.test(asmjit::x86::r8, asmjit::x86::r8);
-        a.jz(slow);
         a.mov(asmjit::x86::r9, asmjit::x86::qword_ptr(asmjit::x86::r8, kOffScriptData));
         a.test(asmjit::x86::r9, asmjit::x86::r9);
         a.jz(slow);
@@ -2540,8 +2579,10 @@ namespace base::asjit {
       a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)), asmjit::x86::rdx);
 
       const asmjit::Label no_heap_vars = a.new_label();
-      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r9, kOffSFDVariables + kOffCallStackLength), 0);
-      a.je(no_heap_vars);
+      a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rsp, 32));
+      a.test(asmjit::x86::byte_ptr(asmjit::x86::rax, kCodeMetadataOffset),
+             static_cast<std::int32_t>(kCodeMetaHasHeapVariables));
+      a.jz(no_heap_vars);
       a.mov(asmjit::x86::rcx, reg::kRegs);
       call_native(reinterpret_cast<std::uintptr_t>(&runtime::ClearHeapVariables));
       a.bind(no_heap_vars);
@@ -2596,6 +2637,8 @@ namespace base::asjit {
       asmjit::Label resume = a.new_label();
       asmjit::Label handback = a.new_label();
       asmjit::Label fast_handback = a.new_label();
+      asmjit::Label script_resolve = a.new_label();
+      asmjit::Label resolved = a.new_label();
       call_handback_stubs.push_back(handback);
 
       const auto next_address = blob_address + static_cast<std::uintptr_t>(next) * sizeof(ByteCode);
@@ -2605,9 +2648,48 @@ namespace base::asjit {
                                    -frame_offset * static_cast<std::int32_t>(kDwordSize)));
       a.test(asmjit::x86::r8, asmjit::x86::r8);
       a.jz(slow);
-      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r8, kOffScriptFuncType),
-            static_cast<std::int32_t>(AngelScript::asFUNC_SCRIPT));
+      a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::r8, kOffScriptFuncType));
+      a.cmp(asmjit::x86::ecx, static_cast<std::int32_t>(AngelScript::asFUNC_SCRIPT));
+      a.je(script_resolve);
+      a.cmp(asmjit::x86::ecx, static_cast<std::int32_t>(AngelScript::asFUNC_DELEGATE));
       a.jne(slow);
+
+      // Delegate: resolve the bound object's virtual method using the same vtable slot the engine's
+      // interface call uses. The object pointer is staged in a scratch XMM register until the frame
+      // checks pass, then pushed as the method's `this` before entering the frame.
+      a.mov(asmjit::x86::rax,
+            asmjit::x86::qword_ptr(asmjit::x86::r8, kOffScriptFunctionObjForDelegate));
+      a.test(asmjit::x86::rax, asmjit::x86::rax);
+      a.jz(slow);
+      a.mov(asmjit::x86::r8,
+            asmjit::x86::qword_ptr(asmjit::x86::r8, kOffScriptFunctionFuncForDelegate));
+      a.test(asmjit::x86::r8, asmjit::x86::r8);
+      a.jz(slow);
+      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r8, kOffScriptFuncType),
+            static_cast<std::int32_t>(AngelScript::asFUNC_VIRTUAL));
+      a.jne(slow);
+      a.movq(asmjit::x86::xmm0, asmjit::x86::rax);
+      a.mov(asmjit::x86::rax,
+            asmjit::x86::qword_ptr(asmjit::x86::rax, kOffScriptObjectObjType));
+      a.test(asmjit::x86::rax, asmjit::x86::rax);
+      a.jz(slow);
+      a.mov(asmjit::x86::ecx,
+            asmjit::x86::dword_ptr(asmjit::x86::r8, kOffScriptFunctionVfTableIdx));
+      a.cmp(asmjit::x86::ecx,
+            asmjit::x86::dword_ptr(asmjit::x86::rax, kOffObjectTypeVFT + kOffCallStackLength));
+      a.jae(slow);
+      a.mov(asmjit::x86::rax,
+            asmjit::x86::qword_ptr(asmjit::x86::rax, kOffObjectTypeVFT + kOffCallStackArray));
+      a.test(asmjit::x86::rax, asmjit::x86::rax);
+      a.jz(slow);
+      a.mov(asmjit::x86::r8, asmjit::x86::qword_ptr(asmjit::x86::rax, asmjit::x86::rcx, 3));
+      a.test(asmjit::x86::r8, asmjit::x86::r8);
+      a.jz(slow);
+      a.jmp(resolved);
+
+      a.bind(script_resolve);
+      a.pxor(asmjit::x86::xmm0, asmjit::x86::xmm0);
+      a.bind(resolved);
       a.mov(asmjit::x86::r9, asmjit::x86::qword_ptr(asmjit::x86::r8, kOffScriptData));
       a.test(asmjit::x86::r9, asmjit::x86::r9);
       a.jz(slow);
@@ -2623,6 +2705,8 @@ namespace base::asjit {
       a.shl(asmjit::x86::rcx, 2);
       a.mov(asmjit::x86::rdx, reg::kStackPointer);
       a.sub(asmjit::x86::rdx, asmjit::x86::rcx);
+      // A delegate pushes its bound object before frame setup; account for that in the block check.
+      a.sub(asmjit::x86::rdx, static_cast<std::int32_t>(kPtrSize));
       a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackBlocks + kOffCallStackLength), 0);
       a.je(slow);
       a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackIndex));
@@ -2643,6 +2727,15 @@ namespace base::asjit {
       a.jz(slow);
 
       publish_registers(next);
+      {
+        const asmjit::Label no_delegate_object = a.new_label();
+        a.movq(asmjit::x86::rax, asmjit::x86::xmm0);
+        a.test(asmjit::x86::rax, asmjit::x86::rax);
+        a.jz(no_delegate_object);
+        a.sub(reg::kStackPointer, static_cast<std::int32_t>(kPtrSize));
+        a.mov(asmjit::x86::qword_ptr(reg::kStackPointer), asmjit::x86::rax);
+        a.bind(no_delegate_object);
+      }
       a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
       a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
 
@@ -2680,8 +2773,10 @@ namespace base::asjit {
       a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)), asmjit::x86::rdx);
 
       const asmjit::Label no_heap_vars = a.new_label();
-      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r9, kOffSFDVariables + kOffCallStackLength), 0);
-      a.je(no_heap_vars);
+      a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rsp, 32));
+      a.test(asmjit::x86::byte_ptr(asmjit::x86::rax, kCodeMetadataOffset),
+             static_cast<std::int32_t>(kCodeMetaHasHeapVariables));
+      a.jz(no_heap_vars);
       a.mov(asmjit::x86::rcx, reg::kRegs);
       call_native(reinterpret_cast<std::uintptr_t>(&runtime::ClearHeapVariables));
       a.bind(no_heap_vars);
@@ -3258,9 +3353,6 @@ namespace base::asjit {
                   }
                   call_native(helper);
 
-                  a.mov(asmjit::x86::r10,
-                        asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
-                  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), 0);
                   if (plan.return_handle) {
                     a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectRegister)),
                           asmjit::x86::rax);
@@ -3296,7 +3388,7 @@ namespace base::asjit {
             std::uint8_t size = 0;
             std::int32_t stack_offset = 0;
           };
-          std::array<PushedArg, 4> pushes{};
+          std::array<PushedArg, 8> pushes{};
           std::size_t push_count = 0;
           std::int64_t cursor = pc;
           bool pattern_ok = true;
@@ -3366,15 +3458,12 @@ namespace base::asjit {
               DirectCallPlan plan;
               if (BuildDirectCallPlan(descr, plan) && plan.arg_count == push_count &&
                   plan.pop_dwords * static_cast<std::int32_t>(kDwordSize) == cumulative &&
-                  plan.arg_count > 0 && plan.arg_count <= 2 && plan.host_slots <= 2) {
-                std::array<std::size_t, 4> arg_push{};
+                  plan.arg_count > 0 && plan.arg_count <= 5 && plan.host_slots <= 5) {
+                std::array<std::size_t, 8> arg_push{};
                 bool plan_ok = true;
+                int arg_kinds_code = 0;
                 for (std::size_t ai = 0; ai < plan.arg_count; ++ai) {
                   const auto& arg = plan.args[ai];
-                  if (arg.fp) {
-                    plan_ok = false;
-                    break;
-                  }
                   bool found = false;
                   for (std::size_t pi = 0; pi < push_count; ++pi) {
                     if (pushes[pi].stack_offset == arg.src_offset && pushes[pi].size == arg.size) {
@@ -3393,6 +3482,17 @@ namespace base::asjit {
                     plan_ok = false;
                     break;
                   }
+                  if (arg.fp)
+                    arg_kinds_code |= 1 << ai;
+                }
+                const int return_kind = plan.return_float ? 1 : 0;
+                void* helper_ptr = nullptr;
+                if (plan_ok) {
+                  helper_ptr = runtime::SelectNativeFastHelper(return_kind,
+                                                               static_cast<int>(plan.arg_count),
+                                                               arg_kinds_code);
+                  if (helper_ptr == nullptr)
+                    plan_ok = false;
                 }
                 if (plan_ok) {
                   const std::int64_t call_next = cursor + call.size();
@@ -3453,46 +3553,71 @@ namespace base::asjit {
                     }
                   };
 
-                  for (std::size_t ai = 0; ai < plan.arg_count; ++ai) {
-                    const auto dst = ai == 0 ? asmjit::x86::r8 : asmjit::x86::r9;
-                    load_arg_into(pushes[arg_push[ai]], dst);
-                  }
+                  std::size_t obj_ai = plan.arg_count;
                   if (plan.uses_stack_object) {
-                    std::size_t obj_ai = 0;
                     for (std::size_t ai = 0; ai < plan.arg_count; ++ai) {
-                      if (plan.args[ai].src_offset == 0)
+                      if (plan.args[ai].src_offset == 0) {
                         obj_ai = ai;
+                        break;
+                      }
                     }
-                    const PushedArg& obj_push = pushes[arg_push[obj_ai]];
-                    if (obj_push.op != AngelScript::asBC_PSF) {
-                      const auto obj_reg = obj_ai == 0 ? asmjit::x86::r8 : asmjit::x86::r9;
-                      asmjit::Label null_object = a.new_label();
-                      a.test(obj_reg, obj_reg);
-                      a.je(null_object);
-                      fault_stubs.emplace_back(null_object, static_cast<std::uint32_t>(cursor));
+                  }
+                  const bool has_object_guard =
+                      plan.uses_stack_object && obj_ai < plan.arg_count &&
+                      pushes[arg_push[obj_ai]].op != AngelScript::asBC_PSF;
+                  std::size_t guarded_obj_ai = plan.arg_count;
+                  const int stack_bytes =
+                      plan.arg_count >= 3
+                          ? ((32 + (static_cast<int>(plan.arg_count) - 2) * 8 + 15) & ~15)
+                          : 0;
+
+                  const auto test_object_guard = [&](const asmjit::x86::Gp& reg) {
+                    asmjit::Label null_object = a.new_label();
+                    a.test(reg, reg);
+                    a.je(null_object);
+                    fault_stubs.emplace_back(null_object, static_cast<std::uint32_t>(cursor));
+                  };
+                  const auto load_fp_to_xmm = [&](const PushedArg& pa, const asmjit::x86::Vec& dst) {
+                    load_arg_into(pa, asmjit::x86::rax);
+                    if (pa.size == 4)
+                      a.movd(dst, asmjit::x86::eax);
+                    else
+                      a.movq(dst, asmjit::x86::rax);
+                  };
+
+                  for (std::size_t ai = 0; ai < plan.arg_count && ai < 2; ++ai) {
+                    const auto& arg = plan.args[ai];
+                    const PushedArg& pa = pushes[arg_push[ai]];
+                    if (arg.fp) {
+                      load_fp_to_xmm(pa, ai == 0 ? asmjit::x86::xmm2 : asmjit::x86::xmm3);
+                    } else {
+                      const auto dst = ai == 0 ? asmjit::x86::r8 : asmjit::x86::r9;
+                      load_arg_into(pa, dst);
+                      if (has_object_guard && obj_ai == ai)
+                        test_object_guard(dst);
+                    }
+                  }
+                  if (has_object_guard && obj_ai >= 2) {
+                    load_arg_into(pushes[arg_push[obj_ai]], asmjit::x86::r11);
+                    test_object_guard(asmjit::x86::r11);
+                    guarded_obj_ai = obj_ai;
+                  }
+                  if (stack_bytes > 0)
+                    a.sub(asmjit::x86::rsp, stack_bytes);
+                  for (std::size_t ai = 2; ai < plan.arg_count; ++ai) {
+                    const std::int32_t slot = 32 + (static_cast<std::int32_t>(ai) - 2) * 8;
+                    if (guarded_obj_ai == ai) {
+                      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, slot), asmjit::x86::r11);
+                    } else {
+                      load_arg_into(pushes[arg_push[ai]], asmjit::x86::rax);
+                      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, slot), asmjit::x86::rax);
                     }
                   }
                   a.mov(asmjit::x86::rcx, reg::kRegs);
                   a.mov(asmjit::x86::rdx, asmjit::Imm(static_cast<std::uint64_t>(plan.target)));
-                  auto helper = reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast0);
-                  if (!plan.return_float) {
-                    helper = plan.arg_count == 1 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast1)
-                             : plan.arg_count == 2 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast2)
-                                                   : reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast0);
-                  } else if (plan.return_size == 1) {
-                    helper = plan.arg_count == 1 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF1)
-                             : plan.arg_count == 2 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF2)
-                                                   : reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF0);
-                  } else {
-                    helper = plan.arg_count == 1 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD1)
-                             : plan.arg_count == 2 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD2)
-                                                   : reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD0);
-                  }
-                  call_native(helper);
-
-                  a.mov(asmjit::x86::r10,
-                        asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
-                  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), 0);
+                  call_native(reinterpret_cast<std::uintptr_t>(helper_ptr));
+                  if (stack_bytes > 0)
+                    a.add(asmjit::x86::rsp, stack_bytes);
                   if (plan.return_handle) {
                     a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectRegister)),
                           asmjit::x86::rax);
@@ -3636,9 +3761,6 @@ namespace base::asjit {
                 call_native(reinterpret_cast<std::uintptr_t>(&runtime::CallNativeGuard));
                 a.add(asmjit::x86::rsp, kFrameSize);
               }
-
-              a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
-              a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), 0);
 
               if (plan.return_handle) {
                 a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectRegister)),

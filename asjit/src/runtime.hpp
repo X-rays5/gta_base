@@ -47,16 +47,38 @@ namespace base::asjit::runtime {
                                               std::uint64_t a0) noexcept;
   [[nodiscard]] std::uint64_t CallNativeFast2(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
                                               std::uint64_t a0, std::uint64_t a1) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFast3(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                              std::uint64_t a0, std::uint64_t a1, std::uint64_t a2) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFast4(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                              std::uint64_t a0, std::uint64_t a1, std::uint64_t a2,
+                                              std::uint64_t a3) noexcept;
   [[nodiscard]] std::uint64_t CallNativeFastF0(AngelScript::asSVMRegisters* regs, std::uintptr_t func) noexcept;
   [[nodiscard]] std::uint64_t CallNativeFastF1(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
                                                std::uint64_t a0) noexcept;
   [[nodiscard]] std::uint64_t CallNativeFastF2(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
                                                std::uint64_t a0, std::uint64_t a1) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastF3(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                               std::uint64_t a0, std::uint64_t a1, std::uint64_t a2) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastF4(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                               std::uint64_t a0, std::uint64_t a1, std::uint64_t a2,
+                                               std::uint64_t a3) noexcept;
   [[nodiscard]] std::uint64_t CallNativeFastD0(AngelScript::asSVMRegisters* regs, std::uintptr_t func) noexcept;
   [[nodiscard]] std::uint64_t CallNativeFastD1(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
                                                std::uint64_t a0) noexcept;
   [[nodiscard]] std::uint64_t CallNativeFastD2(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
                                                std::uint64_t a0, std::uint64_t a1) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastD3(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                               std::uint64_t a0, std::uint64_t a1, std::uint64_t a2) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastD4(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                               std::uint64_t a0, std::uint64_t a1, std::uint64_t a2,
+                                               std::uint64_t a3) noexcept;
+
+  // Selects a typed exception-guarded host-call wrapper for a Win64 signature up to five arguments.
+  // `arg_kinds_code` is a bitmask: bit i is 1 for a floating-point argument and 0 otherwise.
+  // `return_kind` is 0 for integer/pointer/void (rax) or 1 for floating-point (xmm0). Floating
+  // arguments are declared as double inside the wrapper to preserve their register bits; the target
+  // pointer is cast to the matching per-class signature. Returns nullptr for unsupported shapes.
+  [[nodiscard]] void* SelectNativeFastHelper(int return_kind, int arg_count, int arg_kinds_code) noexcept;
 
   // Runs one registered system function - the call a `asBC_CALLSYS` names by id - against the context
   // the register block belongs to.

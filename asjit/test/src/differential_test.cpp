@@ -1481,6 +1481,42 @@ namespace base::asjit::test {
     )AS"), "funcdef handle assignment", {AngelScript::asBC_RefCpyV});
   }
 
+  TEST(Differential, DelegateCallsAgreeWithTheInterpreter) {
+    // A funcdef bound to a class method is `asFUNC_DELEGATE`, the one kind of `asBC_CallPtr` that
+    // pushes its receiver before resolving the virtual method. Both the plain and line-callback
+    // configurations exercise the inline delegate path; reassigning the delegate checks that the
+    // receiver and vtable slot are re-read at each call.
+    const auto source = Source(R"AS(
+      funcdef int Modifier(int);
+
+      class Scale {
+        int factor;
+
+        Scale(int f) { factor = f; }
+
+        int Apply(int value) { return value * factor; }
+        int Add(int value) { return value + factor; }
+      }
+
+      int Work() {
+        Scale scale(3);
+        Modifier@ apply = Modifier(scale.Apply);
+        int total = 0;
+        for (int i = 0; i < 8; i++)
+          total += apply(i);
+        @apply = Modifier(scale.Add);
+        for (int i = 0; i < 4; i++)
+          total += apply(i);
+        return total;
+      }
+
+      void main() { show(Work()); }
+    )AS");
+    ExpectJitMatchesInterpreterUsing(source, "delegate calls", {AngelScript::asBC_CallPtr});
+    ExpectJitMatchesInterpreterUsing(source, "delegate calls under a line callback",
+                                     {AngelScript::asBC_CallPtr}, EngineConfig{.line_callback = true});
+  }
+
   TEST(Differential, InterfaceMethodCallsAgreeWithTheInterpreter) {
     // `asBC_CALLINTF`, which is `asBC_CALL` reached through an interface: the call site names the
     // interface's method, and which implementation runs - and whether the object is even the right

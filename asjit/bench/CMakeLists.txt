@@ -24,6 +24,15 @@ set_property(TARGET ${PROJECT_NAME} PROPERTY COMPILE_WARNING_AS_ERROR ON)
 target_compile_options(${PROJECT_NAME} PRIVATE /bigobj /diagnostics:caret /W4 /permissive- /WX)
 target_compile_definitions(${PROJECT_NAME} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 
+add_executable(asjit_native_bench
+        src/native_main.cpp
+        src/native_workloads.cpp
+        src/native_workloads.hpp
+)
+set_property(TARGET asjit_native_bench PROPERTY COMPILE_WARNING_AS_ERROR ON)
+target_compile_options(asjit_native_bench PRIVATE /bigobj /diagnostics:caret /W4 /permissive- /WX)
+target_compile_definitions(asjit_native_bench PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+
 # Deliberately NOT a configure-time error on a Debug build, which would be the tidier place to catch
 # it. The library is built in Debug for everyday development, and failing the configure would mean
 # adding a benchmark target broke everyone's working build directory. The refusal happens at run

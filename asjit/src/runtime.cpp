@@ -87,28 +87,32 @@ namespace base::asjit::runtime {
   std::uint64_t CallNativeGuard(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
                                 const NativeCallArgs* args) noexcept {
     auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
+    std::uint64_t result = 0;
     try {
       if (args->fast_int_args != 0) {
         const int slots = args->param_size_bytes / 8;
         if (args->return_kind == 1)
-          return std::bit_cast<std::uint32_t>(CallIntegerArgs<float>(func, slots, args->all));
-        if (args->return_kind == 2)
-          return std::bit_cast<std::uint64_t>(CallIntegerArgs<double>(func, slots, args->all));
-        return CallIntegerArgs<std::uint64_t>(func, slots, args->all);
+          result = static_cast<std::uint32_t>(CallIntegerArgs<float>(func, slots, args->all));
+        else if (args->return_kind == 2)
+          result = std::bit_cast<std::uint64_t>(CallIntegerArgs<double>(func, slots, args->all));
+        else
+          result = CallIntegerArgs<std::uint64_t>(func, slots, args->all);
+      } else {
+        auto ret = static_cast<std::uint64_t>(CallX64OnBehalf(
+            reinterpret_cast<const AngelScript::asQWORD*>(args->all),
+            reinterpret_cast<const AngelScript::asQWORD*>(args->floats), args->param_size_bytes,
+            static_cast<AngelScript::asQWORD>(func)));
+        if (args->return_kind == 1)
+          ret = static_cast<AngelScript::asDWORD>(GetReturnedFloat());
+        else if (args->return_kind == 2)
+          ret = static_cast<std::uint64_t>(GetReturnedDouble());
+        result = ret;
       }
-      auto ret = static_cast<std::uint64_t>(CallX64OnBehalf(
-          reinterpret_cast<const AngelScript::asQWORD*>(args->all),
-          reinterpret_cast<const AngelScript::asQWORD*>(args->floats), args->param_size_bytes,
-          static_cast<AngelScript::asQWORD>(func)));
-      if (args->return_kind == 1)
-        ret = static_cast<AngelScript::asDWORD>(GetReturnedFloat());
-      else if (args->return_kind == 2)
-        ret = static_cast<std::uint64_t>(GetReturnedDouble());
-      return ret;
     } catch (...) {
       context->HandleAppException();
-      return 0;
     }
+    context->m_callingSystemFunction = nullptr;
+    return result;
   }
 
   void ClearHeapVariables(AngelScript::asSVMRegisters* regs) noexcept {

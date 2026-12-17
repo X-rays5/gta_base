@@ -1373,6 +1373,462 @@ namespace base::asjit {
       return true;
     }
 
+    [[nodiscard]] asEBCInstr InvertLoopBranch(asEBCInstr op) {
+      switch (op) {
+      case AngelScript::asBC_JS:
+        return AngelScript::asBC_JNS;
+      case AngelScript::asBC_JNS:
+        return AngelScript::asBC_JS;
+      case AngelScript::asBC_JZ:
+        return AngelScript::asBC_JNZ;
+      case AngelScript::asBC_JNZ:
+        return AngelScript::asBC_JZ;
+      case AngelScript::asBC_JP:
+        return AngelScript::asBC_JNP;
+      case AngelScript::asBC_JNP:
+        return AngelScript::asBC_JP;
+      case AngelScript::asBC_JLowZ:
+        return AngelScript::asBC_JLowNZ;
+      case AngelScript::asBC_JLowNZ:
+        return AngelScript::asBC_JLowZ;
+      default:
+        return AngelScript::asBC_MAXBYTECODE;
+      }
+    }
+
+    // Unrolling for loop shapes the canonical counted-loop pass skips: loops with internal forward
+    // branches (continue/break) and unconditional-back-edge loops (while(true)). Each copy keeps the
+    // loop condition and all SUSPEND/JitEntry points; intermediate conditional exits are inverted so
+    // the hot path falls through into the next copy and one back-edge remains per batch.
+    [[nodiscard]] bool BlockUnrollPass(AngelScript::asCScriptFunction* func, AngelScript::asCScriptEngine* engine) {
+      auto& data = *func->scriptData;
+      if (data.tryCatchInfo.GetLength() != 0 || data.sectionIdxs.GetLength() != 0)
+        return false;
+      if (data.byteCode.GetLength() == 0)
+        return false;
+      const auto old_len = static_cast<std::uint32_t>(data.byteCode.GetLength());
+      const asDWORD* old_raw = data.byteCode.AddressOf();
+      Decoded decoded;
+      if (!Decode(old_raw, old_len, decoded))
+        return false;
+      const auto n = static_cast<std::uint32_t>(decoded.instrs.size());
+      if (n < 2)
+        return false;
+
+      struct GeneralLoop {
+        std::uint32_t header = 0;
+        std::uint32_t tail = 0;
+        bool unconditional = false;
+      };
+
+      const auto validate_loop = [&](const GeneralLoop& loop) -> bool {
+        if (loop.header >= loop.tail || loop.tail >= n)
+          return false;
+        const auto& tail_ins = decoded.instrs[loop.tail];
+        if (loop.unconditional) {
+          if (tail_ins.op != AngelScript::asBC_JMP)
+            return false;
+        } else if (InvertLoopBranch(tail_ins.op) == AngelScript::asBC_MAXBYTECODE ||
+                   loop.tail + 1 >= n) {
+          return false;
+        }
+        std::uint32_t words = 0;
+        for (std::uint32_t i = loop.header; i <= loop.tail; ++i) {
+          const auto& ins = decoded.instrs[i];
+          if (ins.op == AngelScript::asBC_TryBlock || ins.op == AngelScript::asBC_VarDecl)
+            return false;
+          words += ins.size;
+        }
+        if (words == 0 || words > 1024)
+          return false;
+        bool has_exit = false;
+        for (std::uint32_t k = 0; k < n; ++k) {
+          const auto& ins = decoded.instrs[k];
+          if (!IsBranch(ins.op))
+            continue;
+          std::uint32_t target_offset = 0;
+          if (!BranchTargetOffset(ins, target_offset))
+            return false;
+          const auto it = decoded.offset_to_index.find(target_offset);
+          if (it == decoded.offset_to_index.end())
+            return false;
+          const auto ti = it->second;
+          const bool inside = k >= loop.header && k <= loop.tail;
+          if (!inside) {
+            if (ti > loop.header && ti <= loop.tail)
+              return false;
+            continue;
+          }
+          if (k == loop.tail) {
+            if (ti != loop.header)
+              return false;
+            continue;
+          }
+          if (ti < loop.header || ti > loop.tail) {
+            has_exit = true;
+            continue;
+          }
+          if (ti == loop.header || ti == k)
+            return false;
+        }
+        if (loop.unconditional && !has_exit)
+          return false;
+        return true;
+      };
+
+      std::vector<GeneralLoop> candidates;
+      for (std::uint32_t i = 0; i < n; ++i) {
+        const auto& ins = decoded.instrs[i];
+        if (!IsBranch(ins.op))
+          continue;
+        std::uint32_t target_offset = 0;
+        if (!BranchTargetOffset(ins, target_offset))
+          continue;
+        const auto it = decoded.offset_to_index.find(target_offset);
+        if (it == decoded.offset_to_index.end() || it->second >= i)
+          continue;
+        GeneralLoop loop;
+        loop.header = it->second;
+        loop.tail = i;
+        if (ins.op == AngelScript::asBC_JMP) {
+          loop.unconditional = true;
+        } else if (InvertLoopBranch(ins.op) == AngelScript::asBC_MAXBYTECODE) {
+          continue;
+        }
+        if (validate_loop(loop))
+          candidates.push_back(loop);
+      }
+      if (candidates.empty())
+        return false;
+      std::sort(candidates.begin(), candidates.end(), [](const GeneralLoop& a, const GeneralLoop& b) {
+        const auto sa = a.tail - a.header;
+        const auto sb = b.tail - b.header;
+        if (sa != sb)
+          return sa < sb;
+        return a.header < b.header;
+      });
+      std::vector<GeneralLoop> selected;
+      for (const auto& loop : candidates) {
+        bool overlap = false;
+        for (const auto& s : selected) {
+          if (!(loop.tail < s.header || loop.header > s.tail)) {
+            overlap = true;
+            break;
+          }
+        }
+        if (!overlap)
+          selected.push_back(loop);
+      }
+      std::sort(selected.begin(), selected.end(),
+                [](const GeneralLoop& a, const GeneralLoop& b) { return a.header < b.header; });
+
+      struct LoopInfo {
+        GeneralLoop loop;
+        std::vector<std::vector<int>> copy_labels;
+        std::vector<std::vector<int>> copy_nodes;
+        std::vector<int> copy_end_nodes;
+      };
+      std::vector<LoopInfo> infos(selected.size());
+      std::vector<int> label_node;
+      const auto alloc_label = [&]() -> int {
+        label_node.push_back(-1);
+        return static_cast<int>(label_node.size()) - 1;
+      };
+      std::vector<int> orig_label(n);
+      for (auto& l : orig_label)
+        l = alloc_label();
+      constexpr int kCopies = 4;
+      for (std::size_t li = 0; li < selected.size(); ++li) {
+        auto& info = infos[li];
+        info.loop = selected[li];
+        const auto len = info.loop.tail - info.loop.header + 1;
+        info.copy_labels.assign(kCopies, std::vector<int>(len));
+        info.copy_nodes.assign(kCopies, std::vector<int>(len, -1));
+        info.copy_end_nodes.assign(kCopies, -1);
+        for (int k = 0; k < kCopies; ++k) {
+          for (std::uint32_t j = 0; j < len; ++j)
+            info.copy_labels[static_cast<std::size_t>(k)][j] = alloc_label();
+        }
+      }
+
+      std::vector<OutNode> out;
+      out.reserve(n * 2 + 32);
+      const auto emit = [&](const BcInstr& ins, int branch_label = -1) {
+        OutNode node;
+        node.ins = ins;
+        node.branch_label = branch_label;
+        out.push_back(node);
+        return static_cast<int>(out.size()) - 1;
+      };
+      std::vector<int> base_node(n, -1);
+      const auto find_loop = [&](std::uint32_t idx) -> int {
+        for (std::size_t li = 0; li < selected.size(); ++li) {
+          if (idx >= selected[li].header && idx <= selected[li].tail)
+            return static_cast<int>(li);
+        }
+        return -1;
+      };
+      std::size_t sel_index = 0;
+      for (std::uint32_t i = 0; i < n;) {
+        if (sel_index < selected.size() && selected[sel_index].header == i) {
+          auto& info = infos[sel_index];
+          const auto& loop = info.loop;
+          const auto len = loop.tail - loop.header + 1;
+          for (int k = 0; k < kCopies; ++k) {
+            for (std::uint32_t j = 0; j < len; ++j) {
+              const std::uint32_t old_idx = loop.header + j;
+              const int local = static_cast<int>(j);
+              label_node[static_cast<std::size_t>(info.copy_labels[static_cast<std::size_t>(k)][j])] =
+                  static_cast<int>(out.size());
+              BcInstr copy = decoded.instrs[old_idx];
+              int branch_label = -1;
+              if (old_idx == loop.tail) {
+                if (loop.unconditional) {
+                  if (k + 1 < kCopies) {
+                    info.copy_nodes[static_cast<std::size_t>(k)][j] = -1;
+                    continue;
+                  }
+                  copy.w[1] = 0;
+                  branch_label = info.copy_labels[0][0];
+                } else if (k + 1 < kCopies) {
+                  const auto inverse = InvertLoopBranch(copy.op);
+                  copy.op = inverse;
+                  copy.w[0] = (copy.w[0] & 0xFFFFFF00u) | static_cast<asDWORD>(inverse);
+                  copy.w[1] = 0;
+                  branch_label = orig_label[loop.tail + 1];
+                } else {
+                  copy.w[1] = 0;
+                  branch_label = info.copy_labels[0][0];
+                }
+              } else if (IsBranch(copy.op)) {
+                std::uint32_t target_offset = 0;
+                if (!BranchTargetOffset(copy, target_offset))
+                  return false;
+                const auto it = decoded.offset_to_index.find(target_offset);
+                if (it == decoded.offset_to_index.end())
+                  return false;
+                const auto ti = it->second;
+                if (ti >= loop.header && ti <= loop.tail) {
+                  branch_label = info.copy_labels[static_cast<std::size_t>(k)][ti - loop.header];
+                } else {
+                  branch_label = orig_label[ti];
+                }
+                copy.w[1] = 0;
+              } else if (copy.op == AngelScript::asBC_JitEntry) {
+                copy.w[1] = 0;
+                copy.w[2] = 0;
+              }
+              const int node = emit(copy, branch_label);
+              info.copy_nodes[static_cast<std::size_t>(k)][j] = node;
+              (void)local;
+            }
+            info.copy_end_nodes[static_cast<std::size_t>(k)] = static_cast<int>(out.size());
+          }
+          for (std::uint32_t j = 0; j < len; ++j) {
+            const auto old_idx = loop.header + j;
+            int node = info.copy_nodes[0][j];
+            if (node < 0) {
+              for (int k = kCopies - 1; k >= 0 && node < 0; --k)
+                node = info.copy_nodes[static_cast<std::size_t>(k)][j];
+            }
+            base_node[old_idx] = node;
+            label_node[static_cast<std::size_t>(orig_label[old_idx])] =
+                node >= 0 ? node : info.copy_end_nodes[0];
+          }
+          i = loop.tail + 1;
+          ++sel_index;
+          continue;
+        }
+        label_node[static_cast<std::size_t>(orig_label[i])] = static_cast<int>(out.size());
+        BcInstr copy = decoded.instrs[i];
+        int branch_label = -1;
+        if (IsBranch(copy.op)) {
+          std::uint32_t target_offset = 0;
+          if (!BranchTargetOffset(copy, target_offset))
+            return false;
+          const auto it = decoded.offset_to_index.find(target_offset);
+          if (it == decoded.offset_to_index.end())
+            return false;
+          const auto ti = it->second;
+          const int li = find_loop(ti);
+          if (li >= 0) {
+            if (ti != selected[static_cast<std::size_t>(li)].header)
+              return false;
+            branch_label = orig_label[ti];
+          } else {
+            branch_label = orig_label[ti];
+          }
+          copy.w[1] = 0;
+        } else if (copy.op == AngelScript::asBC_JitEntry) {
+          copy.w[1] = 0;
+          copy.w[2] = 0;
+        }
+        const int node = emit(copy, branch_label);
+        base_node[i] = node;
+        ++i;
+      }
+
+      std::vector<std::uint32_t> node_offset(out.size() + 1, 0);
+      for (std::size_t i = 0; i < out.size(); ++i)
+        node_offset[i + 1] = node_offset[i] + out[i].ins.size;
+      const std::uint32_t new_len = node_offset.back();
+      for (std::size_t i = 0; i < out.size(); ++i) {
+        auto& node = out[i];
+        if (node.branch_label < 0)
+          continue;
+        const int target_node = label_node[static_cast<std::size_t>(node.branch_label)];
+        if (target_node < 0)
+          return false;
+        const std::int64_t disp = static_cast<std::int64_t>(node_offset[static_cast<std::size_t>(target_node)]) -
+                                  static_cast<std::int64_t>(node_offset[i] + node.ins.size);
+        node.ins.w[1] = static_cast<asDWORD>(static_cast<std::int32_t>(disp));
+      }
+      std::vector<asDWORD> new_code(new_len);
+      for (std::size_t i = 0; i < out.size(); ++i)
+        std::memcpy(&new_code[node_offset[i]], out[i].ins.w.data(), out[i].ins.size * sizeof(asDWORD));
+
+      Decoded check;
+      if (!Decode(new_code.data(), new_len, check))
+        return false;
+      DepthInfo final_depths;
+      if (!SimulateDepths(check, engine, final_depths))
+        return false;
+
+      const auto find_old_index = [&](std::uint32_t pos) -> int {
+        const auto exact = decoded.offset_to_index.find(pos);
+        if (exact != decoded.offset_to_index.end())
+          return static_cast<int>(exact->second);
+        int lo = 0;
+        int hi = static_cast<int>(decoded.instrs.size());
+        while (lo + 1 < hi) {
+          const int mid = lo + (hi - lo) / 2;
+          if (decoded.instrs[static_cast<std::size_t>(mid)].offset <= pos)
+            lo = mid;
+          else
+            hi = mid;
+        }
+        if (lo < static_cast<int>(decoded.instrs.size()) &&
+            decoded.instrs[static_cast<std::size_t>(lo)].offset <= pos)
+          return lo;
+        return -1;
+      };
+      const auto map_base = [&](std::uint32_t pos) -> std::uint32_t {
+        if (pos >= old_len)
+          return new_len;
+        const int idx = find_old_index(pos);
+        if (idx < 0)
+          return new_len;
+        const int node = base_node[static_cast<std::size_t>(idx)];
+        if (node < 0)
+          return new_len;
+        return node_offset[static_cast<std::size_t>(node)] +
+               (pos - decoded.instrs[static_cast<std::size_t>(idx)].offset);
+      };
+
+      std::vector<int> new_lines;
+      struct LineEntry {
+        std::uint32_t pos;
+        int line;
+      };
+      std::vector<LineEntry> line_entries;
+      for (asUINT t = 0; t + 1 < data.lineNumbers.GetLength(); t += 2)
+        line_entries.push_back({map_base(static_cast<std::uint32_t>(data.lineNumbers[t])), data.lineNumbers[t + 1]});
+      for (std::size_t li = 0; li < infos.size(); ++li) {
+        const auto& info = infos[li];
+        const auto& loop = info.loop;
+        const auto len = loop.tail - loop.header + 1;
+        const std::uint32_t old_start = decoded.instrs[loop.header].offset;
+        const std::uint32_t old_end = decoded.instrs[loop.tail].offset + decoded.instrs[loop.tail].size;
+        for (asUINT t = 0; t + 1 < data.lineNumbers.GetLength(); t += 2) {
+          const auto pos = static_cast<std::uint32_t>(data.lineNumbers[t]);
+          if (pos < old_start || pos >= old_end)
+            continue;
+          const int idx = find_old_index(pos);
+          if (idx < static_cast<int>(loop.header) || idx > static_cast<int>(loop.tail))
+            continue;
+          const auto local = static_cast<std::uint32_t>(idx) - loop.header;
+          for (int k = 0; k < kCopies; ++k) {
+            int node = info.copy_nodes[static_cast<std::size_t>(k)][local];
+            if (node < 0) {
+              for (std::uint32_t j = local + 1; j < len && node < 0; ++j)
+                node = info.copy_nodes[static_cast<std::size_t>(k)][j];
+            }
+            const std::uint32_t node_pos =
+                node >= 0 ? node_offset[static_cast<std::size_t>(node)]
+                          : node_offset[static_cast<std::size_t>(info.copy_end_nodes[static_cast<std::size_t>(k)])];
+            line_entries.push_back(
+                {node_pos + (node >= 0 ? pos - decoded.instrs[static_cast<std::size_t>(idx)].offset : 0),
+                 data.lineNumbers[t + 1]});
+          }
+        }
+      }
+      std::stable_sort(line_entries.begin(), line_entries.end(),
+                       [](const LineEntry& a, const LineEntry& b) { return a.pos < b.pos; });
+      std::vector<LineEntry> deduped;
+      deduped.reserve(line_entries.size());
+      for (const auto& e : line_entries) {
+        if (!deduped.empty() && deduped.back().pos == e.pos)
+          deduped.back().line = e.line;
+        else
+          deduped.push_back(e);
+      }
+      new_lines.reserve(deduped.size() * 2);
+      for (const auto& e : deduped) {
+        new_lines.push_back(static_cast<int>(e.pos));
+        new_lines.push_back(e.line);
+      }
+
+      std::vector<AngelScript::asSObjectVariableInfo> new_obj_info;
+      for (asUINT t = 0; t < data.objVariableInfo.GetLength(); ++t) {
+        auto info = data.objVariableInfo[t];
+        info.programPos = map_base(info.programPos);
+        new_obj_info.push_back(info);
+      }
+      for (std::size_t li = 0; li < infos.size(); ++li) {
+        const auto& info = infos[li];
+        const auto& loop = info.loop;
+        const auto len = loop.tail - loop.header + 1;
+        const std::uint32_t old_start = decoded.instrs[loop.header].offset;
+        const std::uint32_t old_end = decoded.instrs[loop.tail].offset + decoded.instrs[loop.tail].size;
+        for (asUINT t = 0; t < data.objVariableInfo.GetLength(); ++t) {
+          const auto& orig = data.objVariableInfo[t];
+          const auto pos = static_cast<std::uint32_t>(orig.programPos);
+          if (pos < old_start || pos >= old_end)
+            continue;
+          const int idx = find_old_index(pos);
+          if (idx < static_cast<int>(loop.header) || idx > static_cast<int>(loop.tail))
+            continue;
+          const auto local = static_cast<std::uint32_t>(idx) - loop.header;
+          for (int k = 0; k < kCopies; ++k) {
+            int node = info.copy_nodes[static_cast<std::size_t>(k)][local];
+            if (node < 0) {
+              for (std::uint32_t j = local + 1; j < len && node < 0; ++j)
+                node = info.copy_nodes[static_cast<std::size_t>(k)][j];
+            }
+            auto copy = orig;
+            const std::uint32_t node_pos =
+                node >= 0 ? node_offset[static_cast<std::size_t>(node)]
+                          : node_offset[static_cast<std::size_t>(info.copy_end_nodes[static_cast<std::size_t>(k)])];
+            copy.programPos = node_pos + (node >= 0 ? pos - decoded.instrs[static_cast<std::size_t>(idx)].offset : 0);
+            new_obj_info.push_back(copy);
+          }
+        }
+      }
+      std::stable_sort(new_obj_info.begin(), new_obj_info.end(),
+                       [](const auto& a, const auto& b) { return a.programPos < b.programPos; });
+
+      data.byteCode.SetLength(new_len);
+      std::memcpy(data.byteCode.AddressOf(), new_code.data(), new_len * sizeof(asDWORD));
+      data.stackNeeded = static_cast<int>(data.variableSpace) + final_depths.max_depth;
+      data.lineNumbers.SetLength(static_cast<asUINT>(new_lines.size()));
+      for (std::size_t t = 0; t < new_lines.size(); ++t)
+        data.lineNumbers[static_cast<asUINT>(t)] = new_lines[t];
+      data.objVariableInfo.SetLength(static_cast<asUINT>(new_obj_info.size()));
+      for (std::size_t t = 0; t < new_obj_info.size(); ++t)
+        data.objVariableInfo[static_cast<asUINT>(t)] = new_obj_info[t];
+      return true;
+    }
+
   } // namespace
 
   namespace {
@@ -1643,6 +2099,7 @@ namespace base::asjit {
       if (!UnrollPass(script_func, script_func->engine))
         break;
     }
+    (void)BlockUnrollPass(script_func, script_func->engine);
   }
 
 } // namespace base::asjit
