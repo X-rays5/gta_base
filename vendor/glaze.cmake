@@ -9,7 +9,7 @@ include(${glaze_SOURCE_DIR}/cmake/glaze-asio.cmake)
 glaze_setup_asio()
 
 set(glaze_ENABLE_SSL ON CACHE BOOL "Enable SSL support in glaze" FORCE)
-set(glaze_INCLUDES_WITH_SYSTEM OFF CACHE BOOL "" FORCE)
+set(glaze_INCLUDES_WITH_SYSTEM ON CACHE BOOL "" FORCE)
 
 # This file is included once per consumer (common, menu, injector); add_subdirectory
 # must run once or glaze's add_library(glaze_glaze) trips CMP0002 on the second call.
