@@ -73,6 +73,7 @@ namespace AngelScript {
     virtual int GetCallStateRegisters(asUINT stackLevel, asDWORD* stackFramePointer,
                                       asIScriptFunction** currentFunction, asDWORD* programPointer,
                                       asDWORD* stackPointer, asDWORD* stackIndex);
+    virtual asIScriptFunction* GetFunction(asUINT stackLevel);
     void PopCallState();
   };
 
@@ -84,6 +85,7 @@ namespace AngelScript {
   class asCScriptFunction : public asIScriptFunction {
   public:
     int GetSpaceNeededForArguments();
+    asJITFunction GetJITFunction() const;
   };
 
   // The engine's own function table lookup, declared for the same reason as the context member above
@@ -194,15 +196,15 @@ namespace base::asjit::runtime {
     // Runs a freshly entered script frame natively if its function is compiled. Returns true when it
     // ran to a RET and the frame was popped again; false leaves the caller to hand control to the VM.
     bool RunCompiledCallee(AngelScript::asSVMRegisters* regs, AngelScript::asIScriptFunction* function) noexcept {
+      thread_local int direct_call_depth = 0;
       auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
-      auto* public_context = reinterpret_cast<AngelScript::asIScriptContext*>(context);
       if (!function || regs->doProcessSuspend)
         return false;
 
-      if (public_context->GetCallstackSize() >= static_cast<AngelScript::asUINT>(kMaxDirectCallDepth))
+      if (direct_call_depth >= static_cast<int>(kMaxDirectCallDepth))
         return false;
 
-      const auto jit = function->GetJITFunction();
+      const auto jit = static_cast<AngelScript::asCScriptFunction*>(function)->asCScriptFunction::GetJITFunction();
       if (jit == nullptr)
         return false;
 
@@ -215,7 +217,9 @@ namespace base::asjit::runtime {
       if (jit_arg == 0)
         return false;
 
+      ++direct_call_depth;
       jit(regs, jit_arg);
+      --direct_call_depth;
 
       // If the callee handed off to the interpreter (suspend, exception, unsupported instruction) the
       // VM owns the rest. Only a stop on a RET can be completed here.
@@ -266,8 +270,7 @@ namespace base::asjit::runtime {
       return false;
 
     context->CallInterfaceMethod(function);
-    auto* public_context = reinterpret_cast<AngelScript::asIScriptContext*>(context);
-    return RunCompiledCallee(regs, public_context->GetFunction(0));
+    return RunCompiledCallee(regs, context->asCContext::GetFunction(0));
   }
 
   void ReleaseScriptHandle(void* object) noexcept {
@@ -524,8 +527,7 @@ namespace base::asjit::runtime {
         return 2;
       }
       context->CallInterfaceMethod(reinterpret_cast<AngelScript::asCScriptFunction*>(target));
-      auto* public_context = reinterpret_cast<AngelScript::asIScriptContext*>(context);
-      return RunCompiledCallee(regs, public_context->GetFunction(0)) ? 2 : 1;
+      return RunCompiledCallee(regs, context->asCContext::GetFunction(0)) ? 2 : 1;
     }
 
     default:

@@ -82,6 +82,15 @@ namespace base::asjit {
     bool is_volatile = false;
   };
 
+  // A module-level address kept in a GPR across the function: globals are reached directly by
+  // address in the bytecode, and re-materialising a 64-bit immediate for every access costs a long
+  // instruction on every load and store in a loop.
+  struct ConstantAddress {
+    std::uintptr_t address = 0;
+    asmjit::x86::Gp reg;
+    bool is_volatile = false;
+  };
+
   inline constexpr std::size_t kPtrSize = sizeof(void*);
   inline constexpr std::size_t kDwordSize = sizeof(AngelScript::asDWORD);
 

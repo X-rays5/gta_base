@@ -543,23 +543,46 @@ namespace base::asjit {
 
       switch (ins.opcode()) {
       case AngelScript::asBC_CMPi:
-      case AngelScript::asBC_CMPu:
-        a.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::eax, var_op32(ins.var0()));
-        a.emit(asmjit::x86::Inst::kIdCmp, asmjit::x86::eax, var_op32(ins.var1()));
+      case AngelScript::asBC_CMPu: {
+        const auto lhs = var_op32(ins.var0());
+        const auto rhs = var_op32(ins.var1());
+        if (lhs.is_reg() || rhs.is_reg()) {
+          a.emit(asmjit::x86::Inst::kIdCmp, lhs, rhs);
+        } else {
+          a.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::eax, lhs);
+          a.emit(asmjit::x86::Inst::kIdCmp, asmjit::x86::eax, rhs);
+        }
         return;
-      case AngelScript::asBC_CMPIi:
-        a.emit(asmjit::x86::Inst::kIdCmp, var_op32(ins.var0()), asmjit::Imm(ins.integer()));
+      }
+      case AngelScript::asBC_CMPIi: {
+        const auto operand = var_op32(ins.var0());
+        if (ins.integer() == 0 && operand.is_reg())
+          a.emit(asmjit::x86::Inst::kIdTest, operand, operand);
+        else
+          a.emit(asmjit::x86::Inst::kIdCmp, operand, asmjit::Imm(ins.integer()));
         return;
-      case AngelScript::asBC_CMPIu:
-        a.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::eax, var_op32(ins.var0()));
-        a.emit(asmjit::x86::Inst::kIdCmp, asmjit::x86::eax, asmjit::Imm(ins.dword()));
+      }
+      case AngelScript::asBC_CMPIu: {
+        const auto operand = var_op32(ins.var0());
+        if (ins.dword() == 0 && operand.is_reg())
+          a.emit(asmjit::x86::Inst::kIdTest, operand, operand);
+        else
+          a.emit(asmjit::x86::Inst::kIdCmp, operand, asmjit::Imm(ins.dword()));
         return;
+      }
       case AngelScript::asBC_CMPi64:
       case AngelScript::asBC_CMPu64:
-      case AngelScript::asBC_CmpPtr:
-        a.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::rax, var_op64(ins.var0()));
-        a.emit(asmjit::x86::Inst::kIdCmp, asmjit::x86::rax, var_op64(ins.var1()));
+      case AngelScript::asBC_CmpPtr: {
+        const auto lhs = var_op64(ins.var0());
+        const auto rhs = var_op64(ins.var1());
+        if (lhs.is_reg() || rhs.is_reg()) {
+          a.emit(asmjit::x86::Inst::kIdCmp, lhs, rhs);
+        } else {
+          a.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::rax, lhs);
+          a.emit(asmjit::x86::Inst::kIdCmp, asmjit::x86::rax, rhs);
+        }
         return;
+      }
       default:
         return;
       }
@@ -613,7 +636,7 @@ namespace base::asjit {
     }
 
     void EmitDirectFloatCompare(asmjit::x86::Assembler& a, const Emitter::Abi& abi,
-                                const Instruction& ins) noexcept {
+                                const Instruction& ins, FloatConstantPool* constants) noexcept {
       const auto op32 = [&](std::int32_t var) {
         for (std::size_t i = 0; i < abi.promoted_count; ++i) {
           if (abi.promoted[i].var == var) {
@@ -635,21 +658,52 @@ namespace base::asjit {
         return asmjit::Operand(asmjit::x86::qword_ptr(abi.fp, -var * static_cast<std::int32_t>(kDwordSize)));
       };
 
+      const auto is_xmm_var = [&](std::int32_t var) {
+        for (std::size_t i = 0; i < abi.promoted_count; ++i) {
+          if (abi.promoted[i].var == var)
+            return abi.promoted[i].is_xmm;
+        }
+        return false;
+      };
       switch (ins.opcode()) {
-      case AngelScript::asBC_CMPf:
-        a.emit(asmjit::x86::Inst::kIdMovss, kFloatScratch, op32(ins.var0()));
-        a.emit(asmjit::x86::Inst::kIdUcomiss, kFloatScratch, op32(ins.var1()));
+      case AngelScript::asBC_CMPf: {
+        const auto lhs = op32(ins.var0());
+        const auto rhs = op32(ins.var1());
+        if (is_xmm_var(ins.var0()))
+          a.emit(asmjit::x86::Inst::kIdUcomiss, lhs, rhs);
+        else {
+          a.emit(asmjit::x86::Inst::kIdMovss, kFloatScratch, lhs);
+          a.emit(asmjit::x86::Inst::kIdUcomiss, kFloatScratch, rhs);
+        }
         return;
-      case AngelScript::asBC_CMPd:
-        a.emit(asmjit::x86::Inst::kIdMovsd, kFloatScratch, op64(ins.var0()));
-        a.emit(asmjit::x86::Inst::kIdUcomisd, kFloatScratch, op64(ins.var1()));
+      }
+      case AngelScript::asBC_CMPd: {
+        const auto lhs = op64(ins.var0());
+        const auto rhs = op64(ins.var1());
+        if (is_xmm_var(ins.var0()))
+          a.emit(asmjit::x86::Inst::kIdUcomisd, lhs, rhs);
+        else {
+          a.emit(asmjit::x86::Inst::kIdMovsd, kFloatScratch, lhs);
+          a.emit(asmjit::x86::Inst::kIdUcomisd, kFloatScratch, rhs);
+        }
         return;
-      case AngelScript::asBC_CMPIf:
-        a.mov(asmjit::x86::eax, asmjit::Imm(FloatBits32(ins.single())));
-        a.movd(asmjit::x86::xmm1, asmjit::x86::eax);
-        a.emit(asmjit::x86::Inst::kIdMovss, kFloatScratch, op32(ins.var0()));
-        a.emit(asmjit::x86::Inst::kIdUcomiss, kFloatScratch, asmjit::x86::xmm1);
+      }
+      case AngelScript::asBC_CMPIf: {
+        const auto constant = constants != nullptr
+                                  ? asmjit::Operand(constants->Intern(a, FloatBits32(ins.single()), 4))
+                                  : asmjit::Operand(asmjit::x86::xmm1);
+        if (constants == nullptr) {
+          a.mov(asmjit::x86::eax, asmjit::Imm(FloatBits32(ins.single())));
+          a.movd(asmjit::x86::xmm1, asmjit::x86::eax);
+        }
+        if (is_xmm_var(ins.var0()))
+          a.emit(asmjit::x86::Inst::kIdUcomiss, op32(ins.var0()), constant);
+        else {
+          a.emit(asmjit::x86::Inst::kIdMovss, kFloatScratch, op32(ins.var0()));
+          a.emit(asmjit::x86::Inst::kIdUcomiss, kFloatScratch, constant);
+        }
         return;
+      }
       default:
         return;
       }
@@ -695,8 +749,10 @@ namespace base::asjit {
     }
 
     struct PromotionPlan {
-      std::array<PromotedVar, 20> vars{};
+      std::array<PromotedVar, 32> vars{};
       std::size_t count = 0;
+      std::array<ConstantAddress, 32> addresses{};
+      std::size_t address_count = 0;
     };
 
     // Chooses scalar frame variables that can live in callee-saved native registers for the whole
@@ -716,10 +772,28 @@ namespace base::asjit {
         std::int32_t var;
         VarInfo info;
       };
+      struct AddressEntry {
+        std::uintptr_t address;
+        std::uint32_t accesses;
+      };
       std::vector<VarEntry>& vars;
+      std::vector<AddressEntry>& addresses;
       bool has_gc_or_call_ops = false;
 
-      explicit PromotionAnalyzer(std::vector<VarEntry>& storage) : vars(storage) {}
+      PromotionAnalyzer(std::vector<VarEntry>& storage, std::vector<AddressEntry>& address_storage)
+          : vars(storage), addresses(address_storage) {}
+
+      void TrackAddress(std::uintptr_t address) {
+        if (address == 0)
+          return;
+        for (auto& entry : addresses) {
+          if (entry.address == address) {
+            ++entry.accesses;
+            return;
+          }
+        }
+        addresses.push_back({address, 1});
+      }
 
       [[nodiscard]] VarInfo& InfoFor(std::int32_t var) {
         for (auto& entry : vars) {
@@ -757,6 +831,22 @@ namespace base::asjit {
 
       [[nodiscard]] bool Consume(const Instruction& ins) {
         const auto op = ins.opcode();
+        switch (op) {
+        case AngelScript::asBC_PshGPtr:
+        case AngelScript::asBC_PshG4:
+        case AngelScript::asBC_SetG4:
+        case AngelScript::asBC_CpyVtoG4:
+        case AngelScript::asBC_CpyGtoV4:
+        case AngelScript::asBC_LdGRdR4:
+        case AngelScript::asBC_LDG:
+        case AngelScript::asBC_PGA:
+        case AngelScript::asBC_FuncPtr:
+        case AngelScript::asBC_OBJTYPE:
+          TrackAddress(static_cast<std::uintptr_t>(ins.pointer()));
+          break;
+        default:
+          break;
+        }
         switch (op) {
         // No frame-variable operand.
         case AngelScript::asBC_PopPtr:
@@ -814,11 +904,17 @@ namespace base::asjit {
         case AngelScript::asBC_JitEntry:
         case AngelScript::asBC_CallPtr:
         case AngelScript::asBC_FuncPtr:
-        case AngelScript::asBC_LoadThisR:
         case AngelScript::asBC_Cast:
         case AngelScript::asBC_JLowZ:
         case AngelScript::asBC_JLowNZ:
         case AngelScript::asBC_Thiscall1:
+          break;
+
+        // `this` lives at the frame pointer itself, which is slot 0. Treating it as a pointer
+        // variable lets hot member accesses use a promoted register as the base instead of reloading
+        // the frame slot each time.
+        case AngelScript::asBC_LoadThisR:
+          Note(0, 8, VarKind::Int);
           break;
 
         // Supported variable accesses.
@@ -1010,28 +1106,38 @@ namespace base::asjit {
         case AngelScript::asBC_uwTOi:
         case AngelScript::asBC_iTOb:
         case AngelScript::asBC_iTOw:
+          Note(ins.var0(), 4);
+          break;
+
         case AngelScript::asBC_i64TOd:
         case AngelScript::asBC_u64TOd:
         case AngelScript::asBC_dTOi64:
         case AngelScript::asBC_dTOu64:
-          Unsafe(ins.var0());
+          Note(ins.var0(), 8);
           break;
 
+        // Distinct-operand conversions are bit moves between slots; the width each operand is
+        // accessed at is fixed, and the slot's kind is decided by the arithmetic instructions that
+        // use it, if any. This keeps conversion temporaries eligible for GPR/XMM promotion.
         case AngelScript::asBC_iTOd:
         case AngelScript::asBC_uTOd:
         case AngelScript::asBC_fTOd:
+        case AngelScript::asBC_iTOi64:
+        case AngelScript::asBC_uTOi64:
+        case AngelScript::asBC_fTOi64:
+        case AngelScript::asBC_fTOu64:
+          Note(ins.var0(), 8);
+          Note(ins.var1(), 4);
+          break;
+
         case AngelScript::asBC_dTOi:
         case AngelScript::asBC_dTOu:
         case AngelScript::asBC_dTOf:
-        case AngelScript::asBC_iTOi64:
-        case AngelScript::asBC_uTOi64:
         case AngelScript::asBC_i64TOi:
         case AngelScript::asBC_i64TOf:
         case AngelScript::asBC_u64TOf:
-        case AngelScript::asBC_fTOi64:
-        case AngelScript::asBC_fTOu64:
-          Unsafe(ins.var0());
-          Unsafe(ins.var1());
+          Note(ins.var0(), 4);
+          Note(ins.var1(), 8);
           break;
 
         case AngelScript::asBC_POWf:
@@ -1102,6 +1208,8 @@ namespace base::asjit {
           PromotedVar var;
           std::uint32_t accesses;
           VarKind kind;
+          bool is_address = false;
+          std::uintptr_t address = 0;
         };
         thread_local std::vector<Candidate> candidates;
         candidates.clear();
@@ -1122,9 +1230,16 @@ namespace base::asjit {
             kind = VarKind::Int;
           candidates.push_back({PromotedVar{var, info.width, {}, {}, false, false}, info.accesses, kind});
         }
+        for (const auto& address : addresses) {
+          candidates.push_back({PromotedVar{}, address.accesses, VarKind::Int, true, address.address});
+        }
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
           if (a.accesses != b.accesses)
             return a.accesses > b.accesses;
+          if (a.is_address != b.is_address)
+            return !a.is_address;
+          if (a.is_address)
+            return a.address < b.address;
           return a.var.var < b.var.var;
         });
 
@@ -1134,19 +1249,26 @@ namespace base::asjit {
           bool xmm = false;
           bool is_volatile = false;
         };
-        std::array<RegSlot, 20> slot_storage{};
+        std::array<RegSlot, 32> slot_storage{};
         std::size_t slot_count = 0;
         const auto add_slot = [&](RegSlot slot) { slot_storage[slot_count++] = slot; };
         auto slots = [&](std::size_t index) -> RegSlot& { return slot_storage[index]; };
-        add_slot({asmjit::x86::r15, {}, false, false});
-        add_slot({asmjit::x86::rbp, {}, false, false});
-        add_slot({asmjit::x86::rdi, {}, false, false});
-        add_slot({asmjit::x86::rsi, {}, false, false});
+        // Volatile registers first for leaf functions: nothing inside the function can clobber them,
+        // so a function with few promoted values avoids saving callee-saved registers entirely.
         if (!has_gc_or_call_ops) {
           add_slot({asmjit::x86::r8, {}, false, true});
           add_slot({asmjit::x86::r9, {}, false, true});
           add_slot({asmjit::x86::r10, {}, false, true});
           add_slot({asmjit::x86::r11, {}, false, true});
+        }
+        add_slot({asmjit::x86::r15, {}, false, false});
+        add_slot({asmjit::x86::rbp, {}, false, false});
+        add_slot({asmjit::x86::rdi, {}, false, false});
+        add_slot({asmjit::x86::rsi, {}, false, false});
+        if (!has_gc_or_call_ops) {
+          add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm3, true, true});
+          add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm4, true, true});
+          add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm5, true, true});
         }
         add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm6, true, false});
         add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm7, true, false});
@@ -1154,15 +1276,15 @@ namespace base::asjit {
         add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm9, true, false});
         add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm10, true, false});
         add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm11, true, false});
-        if (!has_gc_or_call_ops) {
-          add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm3, true, true});
-          add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm4, true, true});
-          add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm5, true, true});
-        }
+        add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm12, true, false});
+        add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm13, true, false});
+        add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm14, true, false});
+        add_slot({asmjit::x86::Gp{}, asmjit::x86::xmm15, true, false});
 
-        bool used[20] = {};
+        bool used[32] = {};
         for (auto& candidate : candidates) {
-          const bool wants_xmm = candidate.kind == VarKind::Float || candidate.kind == VarKind::Double;
+          const bool wants_xmm =
+              !candidate.is_address && (candidate.kind == VarKind::Float || candidate.kind == VarKind::Double);
           bool assigned = false;
           for (std::size_t i = 0; i < slot_count; ++i) {
             if (used[i] || slots(i).xmm != wants_xmm)
@@ -1185,7 +1307,10 @@ namespace base::asjit {
             // candidates of that kind cannot be placed. Continue to let the other pool fill.
             continue;
           }
-          plan.vars[plan.count++] = candidate.var;
+          if (candidate.is_address)
+            plan.addresses[plan.address_count++] = {candidate.address, candidate.var.reg, candidate.var.is_volatile};
+          else
+            plan.vars[plan.count++] = candidate.var;
         }
       }
     };
@@ -1196,9 +1321,9 @@ namespace base::asjit {
         // The two low-width tests read a byte, the six others the low dword - the same width asBC_NOT
         // reads, and a different one from the pair, which is why those two cannot share a comparison.
         if (opcode == AngelScript::asBC_JLowZ || opcode == AngelScript::asBC_JLowNZ)
-          a.cmp(abi.value.r8(), 0);
+          a.test(abi.value.r8(), abi.value.r8());
         else
-          a.cmp(abi.value.r32(), 0);
+          a.test(abi.value.r32(), abi.value.r32());
       }
 
       EmitRelation(a, RelationTestedBy(opcode), taken);
@@ -1255,11 +1380,15 @@ namespace base::asjit {
     auto& blocks = block_storage;
 
     thread_local std::vector<PromotionAnalyzer::VarEntry> promotion_vars;
+    thread_local std::vector<PromotionAnalyzer::AddressEntry> promotion_addresses;
     promotion_vars.clear();
     promotion_vars.reserve(16);
-    PromotionAnalyzer promotion_analyzer(promotion_vars);
+    promotion_addresses.clear();
+    promotion_addresses.reserve(8);
+    PromotionAnalyzer promotion_analyzer(promotion_vars, promotion_addresses);
     bool promotion_ok = true;
     bool has_conditional_branch = false;
+    bool has_load_this = false;
 
     const auto find_block = [&blocks](std::int64_t offset) -> Block* {
       if (offset < 0)
@@ -1309,6 +1438,8 @@ namespace base::asjit {
 
       if (promotion_ok)
         promotion_ok = promotion_analyzer.Consume(ins);
+      if (ins.opcode() == AngelScript::asBC_LoadThisR)
+        has_load_this = true;
 
       const auto next = static_cast<std::int64_t>(pc) + static_cast<std::int64_t>(size);
 
@@ -1338,7 +1469,7 @@ namespace base::asjit {
 
     thread_local LivenessResult liveness_storage;
     liveness_storage.ok = false;
-    if (has_conditional_branch)
+    if (has_conditional_branch || has_load_this)
       AnalyzeValueRegisterLiveness(blob, length, liveness_storage);
     const auto& value_register_liveness = liveness_storage;
 
@@ -1365,9 +1496,13 @@ namespace base::asjit {
       promotion_analyzer.Finish();
     const auto& promotion = promotion_analyzer.plan;
 
+    FloatConstantPool constant_pool;
     Emitter::Abi abi{reg::kRegs, reg::kStackPointer, reg::kFramePointer, reg::kValueRegister};
     abi.promoted = promotion.vars.data();
     abi.promoted_count = promotion.count;
+    abi.addresses = promotion.addresses.data();
+    abi.address_count = promotion.address_count;
+    abi.constants = &constant_pool;
     Emitter emitter(a, abi);
 
     std::array<asmjit::x86::Gp, 16> saved_registers{};
@@ -1389,6 +1524,11 @@ namespace base::asjit {
         saved_xmms[saved_xmm_count++] = promoted.vec;
       else
         add_saved(promoted.reg);
+    }
+    for (std::size_t i = 0; i < promotion.address_count; ++i) {
+      const auto& address = promotion.addresses[i];
+      if (!address.is_volatile)
+        add_saved(address.reg);
     }
 
     // The prologue. The VM enters here with the register block in rcx and the block to run in rdx,
@@ -1424,8 +1564,7 @@ namespace base::asjit {
       a.push(saved_registers[i]);
     // The VM calls in eight bytes off a sixteen-byte boundary, so an even number of pushes needs a pad.
     const bool stack_pad = ((4 + saved_register_count) % 2) == 0;
-    if (stack_pad)
-      a.sub(asmjit::x86::rsp, 8);
+    const std::int32_t home_and_pad = stack_pad ? 40 : 32;
     const std::int32_t xmm_save_size = static_cast<std::int32_t>(saved_xmm_count * 16);
     if (xmm_save_size > 0) {
       a.sub(asmjit::x86::rsp, xmm_save_size);
@@ -1433,8 +1572,8 @@ namespace base::asjit {
         a.movdqu(asmjit::x86::dword_ptr(asmjit::x86::rsp, static_cast<std::int32_t>(i * 16)), saved_xmms[i]);
     }
     // Keep the 32-byte home area reserved for the whole function so call sites do not bracket every
-    // helper or native call with a sub/add pair.
-    a.sub(asmjit::x86::rsp, 32);
+    // helper or native call with a sub/add pair. Any alignment padding folds into the same frame.
+    a.sub(asmjit::x86::rsp, home_and_pad);
     a.mov(reg::kRegs, kArgRegs);
     a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
     a.mov(reg::kFramePointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackFramePointer)));
@@ -1452,6 +1591,10 @@ namespace base::asjit {
       } else {
         a.mov(promoted.reg, asmjit::x86::qword_ptr(reg::kFramePointer, disp));
       }
+    }
+    for (std::size_t i = 0; i < promotion.address_count; ++i) {
+      const auto& address = promotion.addresses[i];
+      a.mov(address.reg, asmjit::Imm(static_cast<std::uint64_t>(address.address)));
     }
     a.jmp(kArgJitEntry);
 
@@ -1488,14 +1631,12 @@ namespace base::asjit {
     // popping corrupts the return address and popping without pushing corrupts two of the caller's
     // registers, and both are silent.
     const auto emit_epilogue = [&]() {
-      a.add(asmjit::x86::rsp, 32);
+      a.add(asmjit::x86::rsp, home_and_pad);
       if (xmm_save_size > 0) {
         for (std::size_t i = 0; i < saved_xmm_count; ++i)
           a.movdqu(saved_xmms[i], asmjit::x86::dword_ptr(asmjit::x86::rsp, static_cast<std::int32_t>(i * 16)));
         a.add(asmjit::x86::rsp, xmm_save_size);
       }
-      if (stack_pad)
-        a.add(asmjit::x86::rsp, 8);
       for (std::size_t i = saved_register_count; i-- > 0;)
         a.pop(saved_registers[i]);
       a.pop(reg::kValueRegister);
@@ -1509,6 +1650,7 @@ namespace base::asjit {
     // Keeping the register publishes and flushes in one place keeps the per-statement suspend stubs
     // tiny and keeps the hot code compact.
     const asmjit::Label shared_exit = a.new_label();
+    const asmjit::Label publish_exit = a.new_label();
     const auto emit_exit = [&](std::int64_t resume_dwords) {
       const auto resume = blob_address + static_cast<std::uintptr_t>(resume_dwords) * sizeof(ByteCode);
       a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(resume)));
@@ -1677,6 +1819,7 @@ namespace base::asjit {
       if (block.loop_header)
         a.align(asmjit::AlignMode::kCode, 16);
       a.bind(block.label);
+      emitter.ResetBlockGuards();
 
       // The block whose code will follow this one's, which is the next in bytecode order - see
       // `emit_transfer`.
@@ -1848,7 +1991,9 @@ namespace base::asjit {
           }
 
           ++result.opcodes_unimplemented[static_cast<std::uint8_t>(ins.opcode())];
-          emit_exit(pc);
+          const auto resume = blob_address + static_cast<std::uintptr_t>(pc) * sizeof(ByteCode);
+          a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(resume)));
+          a.jmp(publish_exit);
           terminated = true;
           break;
         }
@@ -2035,6 +2180,7 @@ namespace base::asjit {
 
           bail_if_suspend(next);
 
+          emitter.ResetBlockGuards();
           block.emitted = true;
           count_translated(ins.opcode());
           pc = static_cast<std::uint32_t>(next);
@@ -2444,6 +2590,37 @@ namespace base::asjit {
                   emitter.FoldStore32(ins.var0(), ins.dword());
                 emitter.FoldStore32(follower.var0(), folded_value);
                 folded = true;
+              } else if ((follower.opcode() == AngelScript::asBC_NEGi ||
+                          follower.opcode() == AngelScript::asBC_BNOT) &&
+                         follower.var0() == ins.var0()) {
+                const std::uint32_t value = follower.opcode() == AngelScript::asBC_NEGi ? 0u - ins.dword()
+                                                                                         : ~ins.dword();
+                emitter.FoldStore32(ins.var0(), value);
+                folded = true;
+              } else if (follower.opcode() == AngelScript::asBC_BAND ||
+                         follower.opcode() == AngelScript::asBC_BOR ||
+                         follower.opcode() == AngelScript::asBC_BXOR) {
+                std::int32_t operand = 0;
+                bool has_constant_operand = false;
+                if (follower.var1() == ins.var0()) {
+                  operand = follower.var2();
+                  has_constant_operand = true;
+                } else if (follower.var2() == ins.var0()) {
+                  operand = follower.var1();
+                  has_constant_operand = true;
+                }
+                if (has_constant_operand) {
+                  const bool skip_set = follower.var0() == ins.var0() && operand != ins.var0();
+                  if (!skip_set)
+                    emitter.FoldStore32(ins.var0(), ins.dword());
+                  unsigned id = asmjit::x86::Inst::kIdAnd;
+                  if (follower.opcode() == AngelScript::asBC_BOR)
+                    id = asmjit::x86::Inst::kIdOr;
+                  else if (follower.opcode() == AngelScript::asBC_BXOR)
+                    id = asmjit::x86::Inst::kIdXor;
+                  emitter.FoldBitwise32(id, follower.var0(), operand, ins.dword());
+                  folded = true;
+                }
               } else if ((follower.opcode() == AngelScript::asBC_DIVi ||
                           follower.opcode() == AngelScript::asBC_MODi ||
                           follower.opcode() == AngelScript::asBC_DIVu ||
@@ -2462,6 +2639,22 @@ namespace base::asjit {
                   emitter.EmitConstantDivMod32(follower.var0(), follower.var1(), divisor, signed_op, rem);
                   folded = true;
                 }
+              } else if ((follower.opcode() == AngelScript::asBC_DIVf ||
+                          follower.opcode() == AngelScript::asBC_MODf) &&
+                         follower.var2() == ins.var0()) {
+                const std::uint32_t bits = ins.dword();
+                const bool divisor_is_zero = (bits & 0x7FFFFFFFu) == 0;
+                if (!divisor_is_zero) {
+                  const bool skip_set = follower.var0() == ins.var0() && follower.var1() != ins.var0();
+                  if (!skip_set)
+                    emitter.FoldStore32(ins.var0(), bits);
+                  if (follower.opcode() == AngelScript::asBC_DIVf)
+                    emitter.FoldFloatBinary32(asmjit::x86::Inst::kIdDivss, follower.var0(), follower.var1(),
+                                              follower.var2(), bits, true, false);
+                  else
+                    emitter.FoldConstantModulus32(follower.var0(), follower.var1(), bits);
+                  folded = true;
+                }
               }
             } else if (is_wide_set) {
               if ((follower.opcode() == AngelScript::asBC_BSLL64 ||
@@ -2478,6 +2671,57 @@ namespace base::asjit {
                 emitter.FoldShift64(id, follower.var0(), follower.var1(),
                                     static_cast<std::int32_t>(ins.qword() & 63));
                 folded = true;
+              } else if ((follower.opcode() == AngelScript::asBC_NEGi64 ||
+                          follower.opcode() == AngelScript::asBC_BNOT64) &&
+                         follower.var0() == ins.var0()) {
+                const std::uint64_t value =
+                    follower.opcode() == AngelScript::asBC_NEGi64 ? 0ull - ins.qword() : ~ins.qword();
+                emitter.FoldStore64(ins.var0(), value);
+                folded = true;
+              } else if (follower.opcode() == AngelScript::asBC_NEGd && follower.var0() == ins.var0()) {
+                emitter.FoldStore64(ins.var0(), ins.qword() ^ 0x8000000000000000ull);
+                folded = true;
+              } else if (follower.opcode() == AngelScript::asBC_MULi64) {
+                std::int32_t operand = 0;
+                bool has_constant_operand = false;
+                if (follower.var1() == ins.var0()) {
+                  operand = follower.var2();
+                  has_constant_operand = true;
+                } else if (follower.var2() == ins.var0()) {
+                  operand = follower.var1();
+                  has_constant_operand = true;
+                }
+                if (has_constant_operand && operand != ins.var0()) {
+                  const bool skip_set = follower.var0() == ins.var0();
+                  if (!skip_set)
+                    emitter.FoldStore64(ins.var0(), ins.qword());
+                  emitter.FoldMultiplyImmediate64(follower.var0(), operand, ins.qword());
+                  folded = true;
+                }
+              } else if (follower.opcode() == AngelScript::asBC_BAND64 ||
+                         follower.opcode() == AngelScript::asBC_BOR64 ||
+                         follower.opcode() == AngelScript::asBC_BXOR64) {
+                std::int32_t operand = 0;
+                bool has_constant_operand = false;
+                if (follower.var1() == ins.var0()) {
+                  operand = follower.var2();
+                  has_constant_operand = true;
+                } else if (follower.var2() == ins.var0()) {
+                  operand = follower.var1();
+                  has_constant_operand = true;
+                }
+                if (has_constant_operand) {
+                  const bool skip_set = follower.var0() == ins.var0() && operand != ins.var0();
+                  if (!skip_set)
+                    emitter.FoldStore64(ins.var0(), ins.qword());
+                  unsigned id = asmjit::x86::Inst::kIdAnd;
+                  if (follower.opcode() == AngelScript::asBC_BOR64)
+                    id = asmjit::x86::Inst::kIdOr;
+                  else if (follower.opcode() == AngelScript::asBC_BXOR64)
+                    id = asmjit::x86::Inst::kIdXor;
+                  emitter.FoldBitwise64(id, follower.var0(), operand, ins.qword());
+                  folded = true;
+                }
               } else if ((follower.opcode() == AngelScript::asBC_DIVi64 ||
                           follower.opcode() == AngelScript::asBC_MODi64 ||
                           follower.opcode() == AngelScript::asBC_DIVu64 ||
@@ -2495,6 +2739,47 @@ namespace base::asjit {
                     emitter.FoldStore64(ins.var0(), ins.qword());
                   emitter.EmitConstantDivMod64(follower.var0(), follower.var1(), divisor, signed_op, rem);
                   folded = true;
+                }
+              } else if (follower.opcode() == AngelScript::asBC_ADDd ||
+                         follower.opcode() == AngelScript::asBC_SUBd ||
+                         follower.opcode() == AngelScript::asBC_MULd ||
+                         follower.opcode() == AngelScript::asBC_DIVd ||
+                         follower.opcode() == AngelScript::asBC_MODd) {
+                const bool lhs_const = follower.var1() == ins.var0();
+                const bool rhs_const = follower.var2() == ins.var0();
+                const bool both_const = lhs_const && rhs_const;
+                const std::uint64_t bits = ins.qword();
+                if (!both_const && (lhs_const || rhs_const)) {
+                  const auto opcode = follower.opcode();
+                  if (opcode == AngelScript::asBC_MODd || opcode == AngelScript::asBC_DIVd) {
+                    if (rhs_const && (bits & 0x7FFFFFFFFFFFFFFFull) != 0) {
+                      const bool skip_set = follower.var0() == ins.var0() && follower.var1() != ins.var0();
+                      if (!skip_set)
+                        emitter.FoldStore64(ins.var0(), bits);
+                      if (opcode == AngelScript::asBC_DIVd)
+                        emitter.FoldFloatBinary64(asmjit::x86::Inst::kIdDivsd, follower.var0(), follower.var1(),
+                                                  follower.var2(), bits, true, false);
+                      else
+                        emitter.FoldConstantModulus64(follower.var0(), follower.var1(), bits);
+                      folded = true;
+                    }
+                  } else {
+                    unsigned id = asmjit::x86::Inst::kIdAddsd;
+                    bool commutative = true;
+                    if (opcode == AngelScript::asBC_SUBd) {
+                      id = asmjit::x86::Inst::kIdSubsd;
+                      commutative = false;
+                    } else if (opcode == AngelScript::asBC_MULd) {
+                      id = asmjit::x86::Inst::kIdMulsd;
+                    }
+                    const std::int32_t other = rhs_const ? follower.var1() : follower.var2();
+                    const bool skip_set = follower.var0() == ins.var0() && other != ins.var0();
+                    if (!skip_set)
+                      emitter.FoldStore64(ins.var0(), bits);
+                    emitter.FoldFloatBinary64(id, follower.var0(), follower.var1(), follower.var2(), bits,
+                                              rhs_const, commutative);
+                    folded = true;
+                  }
                 }
               }
             }
@@ -2521,7 +2806,7 @@ namespace base::asjit {
                 !ValueRegisterLiveAt(value_register_liveness, after_branch, length)) {
               const auto relation = RelationTestedBy(branch.opcode());
               if (IsFloatCompare(ins.opcode())) {
-                EmitDirectFloatCompare(a, abi, ins);
+                EmitDirectFloatCompare(a, abi, ins, &constant_pool);
                 emit_conditional_transfer(target_dwords, after_branch, [&](const asmjit::Label& destination) {
                   EmitDirectFloatRelation(a, relation, destination);
                 });
@@ -2538,6 +2823,76 @@ namespace base::asjit {
               count_translated(branch.opcode());
               terminated = true;
               break;
+            }
+          }
+        }
+
+        if (ins.opcode() == AngelScript::asBC_LdGRdR4 && next < length && find_block(next) == nullptr) {
+          const Instruction alu(blob + next);
+          const auto alu_size = alu.size();
+          const std::int64_t after_alu = next + alu_size;
+          // Include the LdGRdR4 at `pc` and the immediate ALU at `next`, plus the WRTV4 at after_alu.
+          const bool supported_alu = alu.opcode() == AngelScript::asBC_ADDIi ||
+                                     alu.opcode() == AngelScript::asBC_SUBIi ||
+                                     alu.opcode() == AngelScript::asBC_MULIi ||
+                                     alu.opcode() == AngelScript::asBC_ADDIf ||
+                                     alu.opcode() == AngelScript::asBC_SUBIf ||
+                                     alu.opcode() == AngelScript::asBC_MULIf;
+          if (supported_alu && alu_size != 0 && after_alu < length && find_block(after_alu) == nullptr &&
+              alu.var0() == ins.var0() && alu.var1() == ins.var0()) {
+            const Instruction write(blob + after_alu);
+            const auto write_size = write.size();
+            if (write.opcode() == AngelScript::asBC_WRTV4 && write_size != 0 &&
+                write.var0() == ins.var0() && after_alu + write_size <= length) {
+              std::uint32_t imm_bits = 0;
+              if (alu.opcode() == AngelScript::asBC_ADDIi || alu.opcode() == AngelScript::asBC_SUBIi ||
+                  alu.opcode() == AngelScript::asBC_MULIi)
+                imm_bits = static_cast<std::uint32_t>(alu.integerAfterWords());
+              else
+                imm_bits = FloatBits32(alu.singleAfterWords());
+              if (emitter.EmitGlobalRmw(ins.var0(), static_cast<std::uintptr_t>(ins.pointer()), alu.opcode(),
+                                        imm_bits)) {
+                block.emitted = true;
+                count_translated(ins.opcode());
+                count_translated(alu.opcode());
+                count_translated(write.opcode());
+                pc = static_cast<std::uint32_t>(after_alu + write_size);
+                continue;
+              }
+            }
+          }
+        }
+
+        if ((ins.opcode() == AngelScript::asBC_LoadThisR || ins.opcode() == AngelScript::asBC_LoadRObjR) &&
+            next < length && find_block(next) == nullptr) {
+          const Instruction follower(blob + next);
+          const auto follower_size = follower.size();
+          const bool memory_op = follower.opcode() == AngelScript::asBC_RDR1 ||
+                                 follower.opcode() == AngelScript::asBC_RDR2 ||
+                                 follower.opcode() == AngelScript::asBC_RDR4 ||
+                                 follower.opcode() == AngelScript::asBC_RDR8 ||
+                                 follower.opcode() == AngelScript::asBC_WRTV1 ||
+                                 follower.opcode() == AngelScript::asBC_WRTV2 ||
+                                 follower.opcode() == AngelScript::asBC_WRTV4 ||
+                                 follower.opcode() == AngelScript::asBC_WRTV8;
+          if (memory_op && follower_size != 0 && next + follower_size <= length) {
+            const std::int64_t after_follower = next + follower_size;
+            if (!ValueRegisterLiveAt(value_register_liveness, after_follower, length)) {
+              asmjit::Label fault;
+              const auto outcome =
+                  ins.opcode() == AngelScript::asBC_LoadThisR
+                      ? emitter.EmitThisMemoryFused(follower.opcode(), follower.var0(), ins.sword0(), &fault)
+                      : emitter.EmitRObjMemoryFused(follower.opcode(), follower.var0(), ins.var0(),
+                                                    ins.sword1(), &fault);
+              if (outcome != Emitter::Outcome::Unsupported) {
+                if (outcome == Emitter::Outcome::TranslatedWithFaultRoute)
+                  fault_stubs.emplace_back(fault, pc);
+                block.emitted = true;
+                count_translated(ins.opcode());
+                count_translated(follower.opcode());
+                pc = static_cast<std::uint32_t>(after_follower);
+                continue;
+              }
             }
           }
         }
@@ -2630,12 +2985,23 @@ namespace base::asjit {
       emit_epilogue();
     }
 
+    // Exits that hand back mid-function publish promoted locals first. A return jumps straight to
+    // the publication block: its frame is being discarded, so flushing locals would be dead stores.
     a.bind(shared_exit);
+    flush_promoted();
+    a.bind(publish_exit);
     a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffProgramPointer)), asmjit::x86::rax);
     a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)), reg::kStackPointer);
     a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)), reg::kValueRegister);
-    flush_promoted();
     emit_epilogue();
+
+    for (const auto& constant : constant_pool.entries) {
+      a.bind(constant.label);
+      if (constant.width == 4)
+        a.embed_uint32(static_cast<std::uint32_t>(constant.bits));
+      else
+        a.embed_uint64(constant.bits);
+    }
 
     // Every label has been bound by this point - the exits by the loops above, every other label by
     // the instruction that made it - so nothing a branch was waiting on is still waiting. A fixup

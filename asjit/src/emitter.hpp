@@ -6,10 +6,34 @@
 
 #include <asmjit/x86.h>
 
+#include <cstdint>
+#include <vector>
+
 #include "abi.hpp"
 #include "bytecode.hpp"
 
 namespace base::asjit {
+
+  // Constant pool for float and double immediates, embedded after the function's code and addressed
+  // RIP-relative. Deduplicated so repeated literal operands share a cache line.
+  struct FloatConstantPool {
+    struct Entry {
+      asmjit::Label label;
+      std::uint64_t bits;
+      std::uint8_t width;
+    };
+    std::vector<Entry> entries;
+
+    [[nodiscard]] asmjit::x86::Mem Intern(asmjit::x86::Assembler& a, std::uint64_t bits, std::uint8_t width) {
+      for (const auto& entry : entries) {
+        if (entry.bits == bits && entry.width == width)
+          return asmjit::x86::ptr(entry.label, 0, width);
+      }
+      const asmjit::Label label = a.new_label();
+      entries.push_back({label, bits, width});
+      return asmjit::x86::ptr(label, 0, width);
+    }
+  };
 
   // Translates single bytecode instructions into machine code.
   //
@@ -40,6 +64,13 @@ namespace base::asjit {
       // Frame variables allocated to native registers for this function.
       const PromotedVar* promoted = nullptr;
       std::size_t promoted_count = 0;
+
+      // Float constants embedded after the function; null in isolated emitter tests.
+      FloatConstantPool* constants = nullptr;
+
+      // Global addresses kept in native registers for the function's lifetime.
+      const ConstantAddress* addresses = nullptr;
+      std::size_t address_count = 0;
     };
 
     Emitter(asmjit::x86::Assembler& assembler, const Abi& abi) noexcept : a_(assembler), abi_(abi) {}
@@ -124,6 +155,24 @@ namespace base::asjit {
     // eventually disagree with it.
     [[nodiscard]] Outcome Emit(const Instruction& instr, asmjit::Label* out_fault);
 
+    // Drops block-local guard state. The `this` pointer lives in the frame slot at the frame pointer
+    // and cannot be reassigned by script code, so once a straight-line block has null-checked it the
+    // remaining LoadThisR instructions in that block do not need to repeat the test.
+    void ResetBlockGuards() noexcept { this_checked_ = false; }
+
+    // Fused `LoadThisR` + member read/write: addresses the member directly from the `this` pointer
+    // without materialising the intermediate member address in the value register. Only valid when
+    // the value register is dead after the pair.
+    [[nodiscard]] Outcome EmitThisMemoryFused(AngelScript::asEBCInstr memory_opcode, std::int32_t var,
+                                              std::int32_t this_disp, asmjit::Label* out_fault);
+    [[nodiscard]] Outcome EmitRObjMemoryFused(AngelScript::asEBCInstr memory_opcode, std::int32_t var,
+                                              std::int32_t base_var, std::int32_t member_disp,
+                                              asmjit::Label* out_fault);
+    // Fused LdGRdR4 + immediate ALU + WRTV4 on a module global. Returns false when the address was
+    // not promoted, leaving the caller to translate the three instructions normally.
+    [[nodiscard]] bool EmitGlobalRmw(std::int32_t var, std::uintptr_t address,
+                                     AngelScript::asEBCInstr opcode, std::uint32_t imm_bits);
+
     // Direct constant-folding entry points used by whole-instruction peepholes in the JIT compiler.
     void FoldStore32(std::int32_t var, std::uint32_t imm) { StoreVarImm32(var, imm); }
     void FoldStore64(std::int32_t var, std::uint64_t imm) { StoreVarImm64(var, imm); }
@@ -139,8 +188,21 @@ namespace base::asjit {
                               bool remainder);
     void EmitConstantDivMod64(std::int32_t dst, std::int32_t lhs, std::uint64_t divisor, bool is_signed,
                               bool remainder);
+    void FoldBitwise32(unsigned inst_id, std::int32_t dst, std::int32_t src, std::uint32_t imm);
+    void FoldBitwise64(unsigned inst_id, std::int32_t dst, std::int32_t src, std::uint64_t imm);
+    // Constant float/double arithmetic folds. `constant_is_rhs` names which operand the literal
+    // occupies before the instruction; commutative operators accept either side.
+    void FoldFloatBinary32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
+                           std::uint32_t bits, bool constant_is_rhs, bool commutative);
+    void FoldFloatBinary64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
+                           std::uint64_t bits, bool constant_is_rhs, bool commutative);
+    void FoldConstantModulus32(std::int32_t dst, std::int32_t lhs, std::uint32_t bits);
+    void FoldConstantModulus64(std::int32_t dst, std::int32_t lhs, std::uint64_t bits);
+    void FoldMultiplyImmediate64(std::int32_t dst, std::int32_t src, std::uint64_t imm);
 
   private:
+    bool this_checked_ = false;
+
     // The byte displacement of a script variable from the frame pointer. A variable is named by a
     // signed word counting `asDWORD`s below the frame pointer, so this is that word scaled by four and
     // negated - the same arithmetic the interpreter performs when it indexes its `asDWORD*` frame
@@ -162,6 +224,7 @@ namespace base::asjit {
     // Frame variable as a generic instruction operand, register when promoted and frame memory
     // otherwise. Callers use the instruction-id emitter form so one sequence handles both.
     [[nodiscard]] const PromotedVar* Promoted(std::int32_t var) const noexcept;
+    [[nodiscard]] const ConstantAddress* AddressSlot(std::uintptr_t address) const noexcept;
     [[nodiscard]] bool IsPromoted(std::int32_t var) const noexcept;
     [[nodiscard]] asmjit::Operand VarOp32(std::int32_t var) const noexcept;
     [[nodiscard]] asmjit::Operand VarOp64(std::int32_t var) const noexcept;
@@ -182,6 +245,10 @@ namespace base::asjit {
     void StoreVarBits32(std::int32_t var, const asmjit::x86::Gp& src);
     void LoadVarBits64(std::int32_t var, const asmjit::x86::Gp& dst);
     void StoreVarBits64(std::int32_t var, const asmjit::x86::Gp& src);
+    void LoadFloatBits32(std::int32_t var, const asmjit::x86::Vec& dst);
+    void StoreFloatBits32(std::int32_t var, const asmjit::x86::Vec& src);
+    void LoadFloatBits64(std::int32_t var, const asmjit::x86::Vec& dst);
+    void StoreFloatBits64(std::int32_t var, const asmjit::x86::Vec& src);
     void StoreVarImm32(std::int32_t var, std::uint32_t imm);
     void StoreVarImm64(std::int32_t var, std::uint64_t imm);
     void EmitFloatBinary32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
@@ -205,6 +272,8 @@ namespace base::asjit {
     // because the two call for different encodings: a guard on memory folds the load into the
     // comparison, which is one instruction the register form cannot use.
     void EmitNullGuard(const asmjit::x86::Gp& pointer, asmjit::Label* out_fault);
+    void EmitMemoryThroughBase(AngelScript::asEBCInstr memory_opcode, std::int32_t var,
+                               const asmjit::x86::Gp& base, std::int32_t disp);
 
     // Branches to a fault exit when `xmm0` holds an infinity. The exponent operations are the only
     // translations whose failure condition is a property of the *result* rather than of an operand,
@@ -221,7 +290,8 @@ namespace base::asjit {
     // The left operand is a register because it has to be: x86 has no memory-to-memory comparison,
     // and the scripts that compare two variables are the common case. The caller loads it, and the
     // right operand may then be a variable or a constant without the callee having to care which.
-    void EmitCompareToValueRegister(const asmjit::x86::Gp& lhs, const asmjit::Operand& rhs, bool is_signed);
+    void EmitCompareToValueRegister(const asmjit::Operand& lhs, const asmjit::Operand& rhs, bool is_signed);
+    void EmitTestToValueRegister(const asmjit::Operand& value, bool is_signed);
 
     // The float and double form, which cannot share the integer one: the interpreter compares rather
     // than subtracts, so that infinities order correctly and a NaN falls through to "+1". See the
@@ -230,7 +300,8 @@ namespace base::asjit {
     // The right operand is always a register, which is what the SSE compare instruction takes - the
     // caller loads a variable or a constant into it. This is `xmm1` by convention, and the helper
     // leaves it alone.
-    void EmitFloatCompareToValueRegister(const asmjit::Operand& lhs, const asmjit::x86::Vec& rhs, bool is_double);
+    void EmitFloatCompareToValueRegister(const asmjit::Operand& lhs, const asmjit::Operand& rhs, bool is_double,
+                                         bool lhs_in_xmm = false);
 
     asmjit::x86::Assembler& a_;
     Abi abi_;
