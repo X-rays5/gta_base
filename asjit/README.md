@@ -115,7 +115,7 @@ cmake-build-release/asjit/fuzz/asjit_fuzz.exe --iterations 10000 --all-configs -
 cmake-build-release/asjit/fuzz/asjit_fuzz.exe --seed 12345 --iterations 1 --print-script
 ```
 
-`--all-configs` checks `plain`, `linecb`, `noopt` and `fullcov` on every seed; without it, `plain` plus one rotated alternate is checked. A failing seed is reproducible from `--seed` alone. A long run of 3,000 seeds across all four configurations (12,000 differential checks) has completed clean.
+`--all-configs` checks `plain`, `linecb`, `noopt` and `fullcov` on every seed; without it, `plain` plus one rotated alternate is checked. A failing seed is reproducible from `--seed` alone. A long run of 3,000 seeds across all four configurations (12,000 differential checks) has completed clean. GitHub CI runs a Release sweep of `asjit_fuzz` (1,000 seeds, all four configs) on every push and pull request, in addition to the bounded fuzz tests inside `asjit_test`.
 
 ## Benchmarks
 

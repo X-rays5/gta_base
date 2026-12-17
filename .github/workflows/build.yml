@@ -122,7 +122,6 @@ jobs:
 
       - name: Run Unit Tests
         if: matrix.language == 'c-cpp' && matrix.build-config == 'Release'
-        continue-on-error: true
         run: |
           New-Item -ItemType directory -Path ${{ env.TEST_RESULTS_DIR }} -Force
           cd ${{ env.BUILD_DIR }}
@@ -132,14 +131,32 @@ jobs:
         uses: EnricoMi/publish-unit-test-result-action/windows@v2.26.0
         with:
           files: ${{ env.TEST_RESULTS_DIR }}/*.xml
+      - name: Run Fuzz Sweep
+        if: matrix.language == 'c-cpp' && matrix.build-config == 'Release'
+        run: |
+          $fuzz = Get-ChildItem -Path "${{ env.BUILD_DIR }}" -Filter asjit_fuzz.exe -Recurse | Select-Object -First 1
+          if (-not $fuzz) { throw "asjit_fuzz.exe was not built" }
+          $outDir = "${{ env.TEST_RESULTS_DIR }}/fuzz"
+          New-Item -ItemType directory -Path $outDir -Force | Out-Null
+          $logFile = Join-Path $outDir "fuzz-output.txt"
+          & $fuzz.FullName --seed ${{ github.run_number }} --iterations 1000 --all-configs --out-dir $outDir 2>&1 | Tee-Object -FilePath $logFile
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { exit $code }
+      - name: Upload Fuzz Results
+        if: matrix.language == 'c-cpp' && matrix.build-config == 'Release' && always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fuzz-results
+          path: ${{ env.TEST_RESULTS_DIR }}/fuzz
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Run Coverage Tests
         if: matrix.language == 'c-cpp' && matrix.build-config == 'Debug'
-        continue-on-error: true
         run: |
           cmake --build ${{ env.BUILD_DIR }} --target coverage --config ${{ matrix.build-config }}
       - name: Upload Coverage Results
-        if: matrix.language == 'c-cpp' && matrix.build-config == 'Debug'
+        if: matrix.language == 'c-cpp' && matrix.build-config == 'Debug' && always()
         uses: actions/upload-artifact@v7.0.2
         with:
           name: coverage-report
