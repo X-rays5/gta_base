@@ -40,6 +40,24 @@ namespace base::asjit::runtime {
   [[nodiscard]] std::uint64_t CallNativeGuard(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
                                               const NativeCallArgs* args) noexcept;
 
+  // Direct host-call guards for the common 0-2 integer/pointer argument shapes. They avoid the
+  // argument buffer and dispatch of CallNativeGuard while keeping the same exception conversion.
+  [[nodiscard]] std::uint64_t CallNativeFast0(AngelScript::asSVMRegisters* regs, std::uintptr_t func) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFast1(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                              std::uint64_t a0) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFast2(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                              std::uint64_t a0, std::uint64_t a1) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastF0(AngelScript::asSVMRegisters* regs, std::uintptr_t func) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastF1(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                               std::uint64_t a0) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastF2(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                               std::uint64_t a0, std::uint64_t a1) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastD0(AngelScript::asSVMRegisters* regs, std::uintptr_t func) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastD1(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                               std::uint64_t a0) noexcept;
+  [[nodiscard]] std::uint64_t CallNativeFastD2(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                               std::uint64_t a0, std::uint64_t a1) noexcept;
+
   // Runs one registered system function - the call a `asBC_CALLSYS` names by id - against the context
   // the register block belongs to.
   //
@@ -77,6 +95,7 @@ namespace base::asjit::runtime {
   // Script-class specializations chosen at translation time from the type flags, so the hot path does
   // not re-read flags through the type-info interface on every instruction.
   void ReleaseScriptHandle(void* object) noexcept;
+  void ReleaseSimpleScriptObject(void* object, const void* type) noexcept;
   void AssignScriptHandle(void** destination, void* source) noexcept;
 
   // Re-points a handle, releasing what the destination held and taking a reference on the source.

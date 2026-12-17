@@ -140,7 +140,6 @@ namespace base::asjit {
 
     [[nodiscard]] bool IsUnsupportedOpcode(AngelScript::asEBCInstr op) {
       switch (op) {
-      case AngelScript::asBC_JMPP:
       case AngelScript::asBC_ALLOC:
       case AngelScript::asBC_FREE:
       case AngelScript::asBC_REFCPY:
@@ -158,7 +157,6 @@ namespace base::asjit {
       case AngelScript::asBC_CALLINTF:
       case AngelScript::asBC_STR:
       case AngelScript::asBC_Thiscall1:
-      case AngelScript::asBC_LoadThisR:
       case AngelScript::asBC_LoadRObjR:
       case AngelScript::asBC_LoadVObjR:
       case AngelScript::asBC_CHKREF:
@@ -196,7 +194,21 @@ namespace base::asjit {
     }
 
     [[nodiscard]] bool ScriptCallPopDwords(const AngelScript::asCScriptFunction* func, int& pop) {
-      if (func == nullptr || func->scriptData == nullptr || func->funcType != AngelScript::asFUNC_SCRIPT)
+      if (func == nullptr)
+        return false;
+      if (func->scriptData == nullptr) {
+        if (func->funcType != AngelScript::asFUNC_VIRTUAL)
+          return false;
+        pop = 0;
+        for (asUINT fi = 0; fi < func->parameterTypes.GetLength(); ++fi)
+          pop += func->parameterTypes[fi].GetSizeOnStackDWords();
+        if (func->objectType != nullptr)
+          pop += static_cast<int>(AS_PTR_SIZE);
+        if (func->DoesReturnOnStack())
+          pop += static_cast<int>(AS_PTR_SIZE);
+        return true;
+      }
+      if (func->funcType != AngelScript::asFUNC_SCRIPT && func->funcType != AngelScript::asFUNC_VIRTUAL)
         return false;
       const auto& code = func->scriptData->byteCode;
       const auto len = static_cast<std::uint32_t>(code.GetLength());
@@ -262,7 +274,7 @@ namespace base::asjit {
 
         int inc = AngelScript::asBCInfo[static_cast<std::uint32_t>(ins.op)].stackInc;
         if (inc == 0xFFFF) {
-          if (ins.op == AngelScript::asBC_CALL) {
+          if (ins.op == AngelScript::asBC_CALL || ins.op == AngelScript::asBC_CALLINTF) {
             const int id = static_cast<std::int32_t>(ins.w[1]);
             if (id < 0 || static_cast<asUINT>(id) >= engine->scriptFunctions.GetLength())
               return false;
@@ -344,14 +356,16 @@ namespace base::asjit {
       arg_words = 0;
       for (asUINT i = 0; i < callee->parameterTypes.GetLength(); ++i) {
         const auto& dt = callee->parameterTypes[i];
-        if (!IsScalarType(dt))
+        const bool reference_param = dt.IsReference();
+        if (!IsScalarType(dt) && !reference_param)
           return false;
         arg_words += dt.GetSizeOnStackDWords();
       }
       const auto variable_space = static_cast<int>(callee->scriptData->variableSpace);
       for (asUINT i = 0; i < callee->scriptData->variables.GetLength(); ++i) {
         const auto* var = callee->scriptData->variables[i];
-        if (var->onHeap || !IsScalarType(var->type))
+        const bool reference_slot = var->type.IsReference();
+        if ((var->onHeap && !reference_slot) || (!IsScalarType(var->type) && !reference_slot))
           return false;
         if (var->stackOffset > variable_space || var->stackOffset < -(arg_words))
           return false;
@@ -373,9 +387,10 @@ namespace base::asjit {
         if (IsUnsupportedOpcode(ins.op))
           return false;
         const auto type = AngelScript::asBCInfo[static_cast<std::uint32_t>(ins.op)].type;
-        if (type == AngelScript::asBCTYPE_W_ARG || type == AngelScript::asBCTYPE_wW_W_ARG ||
-            type == AngelScript::asBCTYPE_W_DW_ARG || type == AngelScript::asBCTYPE_rW_W_DW_ARG ||
-            type == AngelScript::asBCTYPE_rW_DW_DW_ARG || type == AngelScript::asBCTYPE_INFO)
+        if (ins.op != AngelScript::asBC_LoadThisR &&
+            (type == AngelScript::asBCTYPE_W_ARG || type == AngelScript::asBCTYPE_wW_W_ARG ||
+             type == AngelScript::asBCTYPE_W_DW_ARG || type == AngelScript::asBCTYPE_rW_W_DW_ARG ||
+             type == AngelScript::asBCTYPE_rW_DW_DW_ARG || type == AngelScript::asBCTYPE_INFO))
           return false;
         if (IsBranch(ins.op)) {
           std::uint32_t target = 0;
@@ -689,6 +704,18 @@ namespace base::asjit {
             emit(copy, -1, 0xFFFFFFFFu);
             continue;
           }
+          if (copy.op == AngelScript::asBC_LoadThisR) {
+            const std::int16_t member_offset = VarWord0(copy);
+            BcInstr as_ref;
+            as_ref.op = AngelScript::asBC_LoadRObjR;
+            as_ref.size = 3;
+            as_ref.w[0] = static_cast<asDWORD>(AngelScript::asBC_LoadRObjR) |
+                          (static_cast<asDWORD>(static_cast<std::uint16_t>(plan.shift)) << 16);
+            as_ref.w[1] = static_cast<asDWORD>(static_cast<std::uint16_t>(member_offset));
+            as_ref.w[2] = 0;
+            emit(as_ref, -1, 0xFFFFFFFFu);
+            continue;
+          }
           if (copy.op == AngelScript::asBC_LDV && VarWord0(copy) > plan.callee_vs) {
             // Arithmetic-stack slot constants from an already-inlined callee are relative to that
             // callee's frame, not frame variables; rebase them onto this call's stack depth.
@@ -845,6 +872,11 @@ namespace base::asjit {
             continue;
           if (var->type.IsObject() || var->type.IsFuncdef() || var->type.IsReference())
             continue;
+          if (auto* type_info = var->type.GetTypeInfo()) {
+            type_info->AddRefInternal();
+            if (auto* group = engine->FindConfigGroupForTypeInfo(type_info))
+              group->AddRef();
+          }
           func->AddVariable(var->name, var->type, new_offset, false);
         }
       }
@@ -1050,7 +1082,7 @@ namespace base::asjit {
         return false;
       for (asUINT i = 0; i < data.variables.GetLength(); ++i) {
         const auto* var = data.variables[i];
-        if (var->onHeap || var->type.IsObject() || var->type.IsFuncdef() || var->type.IsReference())
+        if (var->onHeap || var->type.IsObject() || var->type.IsFuncdef())
           return false;
       }
 
@@ -1117,35 +1149,6 @@ namespace base::asjit {
         }
       };
 
-      for (std::uint32_t i = 0; i < decoded.instrs.size(); ++i) {
-        label_node[static_cast<std::size_t>(labels[i])] = static_cast<int>(out.size());
-        BcInstr copy = decoded.instrs[i];
-        int branch_label = -1;
-        if (IsBranch(copy.op)) {
-          std::uint32_t target = 0;
-          if (!BranchTargetOffset(copy, target))
-            return false;
-          const auto it = decoded.offset_to_index.find(target);
-          if (it == decoded.offset_to_index.end())
-            return false;
-          branch_label = labels[it->second];
-          if (i == cand.preheader_index)
-            branch_label = header_label;
-          copy.w[1] = 0;
-        } else {
-          zero_jit_entry(copy);
-        }
-        emit(copy, branch_label);
-      }
-
-      const auto make_var0 = [](AngelScript::asEBCInstr op, int var) {
-        BcInstr ins;
-        ins.op = op;
-        ins.size = 1;
-        ins.w[0] = static_cast<asDWORD>(op) |
-                   (static_cast<asDWORD>(static_cast<std::uint16_t>(var)) << 16);
-        return ins;
-      };
       const auto make_var0_var1 = [](AngelScript::asEBCInstr op, int var0, int var1) {
         BcInstr ins;
         ins.op = op;
@@ -1165,6 +1168,41 @@ namespace base::asjit {
                    (static_cast<asDWORD>(static_cast<std::uint16_t>(var2)) << 16);
         return ins;
       };
+
+      for (std::uint32_t i = 0; i < decoded.instrs.size(); ++i) {
+        label_node[static_cast<std::size_t>(labels[i])] = static_cast<int>(out.size());
+        if (variable_guard && i == cand.preheader_index) {
+          emit(make_var0_var1(AngelScript::asBC_iTOi64, temp_bound, cand.bound_var));
+          BcInstr init_const;
+          init_const.op = AngelScript::asBC_SetV8;
+          init_const.size = 3;
+          init_const.w[0] = static_cast<asDWORD>(AngelScript::asBC_SetV8) |
+                            (static_cast<asDWORD>(static_cast<std::uint16_t>(temp_const)) << 16);
+          const std::uint64_t const_bits = static_cast<std::uint64_t>(kUnrollFactor - 1);
+          init_const.w[1] = static_cast<asDWORD>(const_bits & 0xFFFFFFFFull);
+          init_const.w[2] = static_cast<asDWORD>(const_bits >> 32);
+          emit(init_const);
+          emit(make_var0_var1_var2(AngelScript::asBC_SUBi64, temp_bound, temp_bound, temp_const));
+        }
+        BcInstr copy = decoded.instrs[i];
+        int branch_label = -1;
+        if (IsBranch(copy.op)) {
+          std::uint32_t target = 0;
+          if (!BranchTargetOffset(copy, target))
+            return false;
+          const auto it = decoded.offset_to_index.find(target);
+          if (it == decoded.offset_to_index.end())
+            return false;
+          branch_label = labels[it->second];
+          if (i == cand.preheader_index)
+            branch_label = header_label;
+          copy.w[1] = 0;
+        } else {
+          zero_jit_entry(copy);
+        }
+        emit(copy, branch_label);
+      }
+
       const auto make_jmp = [](int label) {
         BcInstr ins;
         ins.op = AngelScript::asBC_JMP;
@@ -1206,17 +1244,6 @@ namespace base::asjit {
       emit_range_copy(cand.cond_start, cand.compare_index, cond_start_off, cond_prefix_end_off);
       if (variable_guard) {
         emit(make_var0_var1(AngelScript::asBC_iTOi64, temp_i, cand.induction_var));
-        emit(make_var0_var1(AngelScript::asBC_iTOi64, temp_bound, cand.bound_var));
-        BcInstr set_const;
-        set_const.op = AngelScript::asBC_SetV8;
-        set_const.size = 3;
-        set_const.w[0] = static_cast<asDWORD>(AngelScript::asBC_SetV8) |
-                         (static_cast<asDWORD>(static_cast<std::uint16_t>(temp_const)) << 16);
-        const std::uint64_t const_bits = static_cast<std::uint64_t>(kUnrollFactor - 1);
-        set_const.w[1] = static_cast<asDWORD>(const_bits & 0xFFFFFFFFull);
-        set_const.w[2] = static_cast<asDWORD>(const_bits >> 32);
-        emit(set_const);
-        emit(make_var0_var1_var2(AngelScript::asBC_SUBi64, temp_bound, temp_bound, temp_const));
         emit(make_var0_var1(AngelScript::asBC_CMPi64, temp_i, temp_bound));
       } else {
         BcInstr cmp;
@@ -1348,6 +1375,251 @@ namespace base::asjit {
 
   } // namespace
 
+  namespace {
+    struct CodeReferences {
+      std::unordered_map<const AngelScript::asCObjectType*, std::int64_t> obj_types;
+      std::unordered_map<int, std::int64_t> func_ids;
+      std::unordered_map<int, std::int64_t> sys_groups;
+      std::unordered_map<const AngelScript::asCScriptFunction*, std::int64_t> func_ptrs;
+      std::unordered_map<AngelScript::asCGlobalProperty*, std::int64_t> prop_groups;
+      std::unordered_set<AngelScript::asCGlobalProperty*> props;
+      std::unordered_map<void*, std::int64_t> strings;
+    };
+
+    void ScanCodeReferences(AngelScript::asCScriptFunction* func, const asDWORD* bc, asUINT length,
+                            CodeReferences& refs) {
+      for (asUINT n = 0; n < length;) {
+        const auto op = static_cast<AngelScript::asEBCInstr>(*reinterpret_cast<const asBYTE*>(&bc[n]));
+        if (static_cast<asUINT>(op) >= AngelScript::asBC_MAXBYTECODE)
+          break;
+        const auto size = AngelScript::asBCTypeSize[AngelScript::asBCInfo[static_cast<asUINT>(op)].type];
+        if (size <= 0 || n + static_cast<asUINT>(size) > length)
+          break;
+        switch (op) {
+        case AngelScript::asBC_OBJTYPE:
+        case AngelScript::asBC_FREE:
+        case AngelScript::asBC_REFCPY:
+        case AngelScript::asBC_RefCpyV: {
+          auto* obj_type = reinterpret_cast<AngelScript::asCObjectType*>(asBC_PTRARG(&bc[n]));
+          if (obj_type != nullptr)
+            ++refs.obj_types[obj_type];
+          break;
+        }
+        case AngelScript::asBC_ALLOC: {
+          auto* obj_type = reinterpret_cast<AngelScript::asCObjectType*>(asBC_PTRARG(&bc[n]));
+          if (obj_type != nullptr)
+            ++refs.obj_types[obj_type];
+          const int func_id = asBC_INTARG(&bc[n] + AS_PTR_SIZE);
+          if (func_id > 0)
+            ++refs.func_ids[func_id];
+          break;
+        }
+        case AngelScript::asBC_PGA:
+        case AngelScript::asBC_PshGPtr:
+        case AngelScript::asBC_LDG:
+        case AngelScript::asBC_PshG4:
+        case AngelScript::asBC_LdGRdR4:
+        case AngelScript::asBC_CpyGtoV4:
+        case AngelScript::asBC_CpyVtoG4:
+        case AngelScript::asBC_SetG4: {
+          auto* ptr = reinterpret_cast<void*>(asBC_PTRARG(&bc[n]));
+          if (ptr == nullptr)
+            break;
+          if (auto* prop = func->GetPropertyByGlobalVarPtr(ptr)) {
+            refs.props.insert(prop);
+            ++refs.prop_groups[prop];
+          } else {
+            ++refs.strings[ptr];
+          }
+          break;
+        }
+        case AngelScript::asBC_CALLSYS: {
+          const int func_id = asBC_INTARG(&bc[n]);
+          if (func_id > 0) {
+            ++refs.func_ids[func_id];
+            ++refs.sys_groups[func_id];
+          }
+          break;
+        }
+        case AngelScript::asBC_CALL:
+        case AngelScript::asBC_CALLINTF: {
+          const int func_id = asBC_INTARG(&bc[n]);
+          if (func_id > 0)
+            ++refs.func_ids[func_id];
+          break;
+        }
+        case AngelScript::asBC_FuncPtr: {
+          auto* fn = reinterpret_cast<AngelScript::asCScriptFunction*>(asBC_PTRARG(&bc[n]));
+          if (fn != nullptr)
+            ++refs.func_ptrs[fn];
+          break;
+        }
+        default:
+          break;
+        }
+        n += static_cast<asUINT>(size);
+      }
+    }
+
+    template <typename Map, typename OnAdd, typename OnRemove>
+    void ApplyCountDelta(const Map& old_refs, const Map& new_refs, OnAdd&& on_add, OnRemove&& on_remove) {
+      for (const auto& [key, new_count] : new_refs) {
+        const auto it = old_refs.find(key);
+        const std::int64_t old_count = it == old_refs.end() ? 0 : it->second;
+        for (std::int64_t n = old_count; n < new_count; ++n)
+          on_add(key);
+        for (std::int64_t n = new_count; n < old_count; ++n)
+          on_remove(key);
+      }
+      for (const auto& [key, old_count] : old_refs) {
+        if (new_refs.find(key) != new_refs.end())
+          continue;
+        for (std::int64_t n = 0; n < old_count; ++n)
+          on_remove(key);
+      }
+    }
+  } // namespace
+
+  void SynchronizeByteCodeReferences(AngelScript::asIScriptFunction* func, const asDWORD* old_code,
+                                     asUINT old_length) {
+    if (func == nullptr || old_code == nullptr)
+      return;
+    auto* script_func = static_cast<AngelScript::asCScriptFunction*>(func);
+    if (script_func->scriptData == nullptr || script_func->engine == nullptr)
+      return;
+    auto& code = script_func->scriptData->byteCode;
+    auto* engine = script_func->engine;
+    asDWORD* new_code = code.AddressOf();
+    const asUINT new_length = code.GetLength();
+    if (new_code == nullptr)
+      return;
+
+    CodeReferences old_refs;
+    CodeReferences new_refs;
+    ScanCodeReferences(script_func, old_code, old_length, old_refs);
+    ScanCodeReferences(script_func, new_code, new_length, new_refs);
+
+    ApplyCountDelta(
+        old_refs.obj_types, new_refs.obj_types,
+        [](const AngelScript::asCObjectType* type) { const_cast<AngelScript::asCObjectType*>(type)->AddRefInternal(); },
+        [](const AngelScript::asCObjectType* type) {
+          const_cast<AngelScript::asCObjectType*>(type)->ReleaseInternal();
+        });
+    ApplyCountDelta(
+        old_refs.func_ptrs, new_refs.func_ptrs,
+        [](const AngelScript::asCScriptFunction* fn) {
+          const_cast<AngelScript::asCScriptFunction*>(fn)->AddRefInternal();
+        },
+        [](const AngelScript::asCScriptFunction* fn) {
+          const_cast<AngelScript::asCScriptFunction*>(fn)->ReleaseInternal();
+        });
+    ApplyCountDelta(
+        old_refs.func_ids, new_refs.func_ids,
+        [engine](int id) {
+          if (static_cast<asUINT>(id) < engine->scriptFunctions.GetLength()) {
+            if (auto* fn = engine->scriptFunctions[static_cast<asUINT>(id)])
+              fn->AddRefInternal();
+          }
+        },
+        [engine](int id) {
+          if (static_cast<asUINT>(id) < engine->scriptFunctions.GetLength()) {
+            if (auto* fn = engine->scriptFunctions[static_cast<asUINT>(id)])
+              fn->ReleaseInternal();
+          }
+        });
+    ApplyCountDelta(
+        old_refs.sys_groups, new_refs.sys_groups,
+        [engine](int id) {
+          if (auto* group = engine->FindConfigGroupForFunction(id))
+            group->AddRef();
+        },
+        [engine](int id) {
+          if (auto* group = engine->FindConfigGroupForFunction(id))
+            group->Release();
+        });
+    ApplyCountDelta(
+        old_refs.prop_groups, new_refs.prop_groups,
+        [engine](AngelScript::asCGlobalProperty* prop) {
+          if (auto* group = engine->FindConfigGroupForGlobalVar(prop->id))
+            group->AddRef();
+        },
+        [engine](AngelScript::asCGlobalProperty* prop) {
+          if (auto* group = engine->FindConfigGroupForGlobalVar(prop->id))
+            group->Release();
+        });
+    for (auto* prop : new_refs.props) {
+      if (old_refs.props.find(prop) == old_refs.props.end())
+        prop->AddRef();
+    }
+    for (auto* prop : old_refs.props) {
+      if (new_refs.props.find(prop) == new_refs.props.end())
+        prop->Release();
+    }
+
+    std::unordered_map<void*, std::vector<void*>> string_replacements;
+    if (engine->stringFactory != nullptr) {
+      for (const auto& [ptr, new_count] : new_refs.strings) {
+        const auto it = old_refs.strings.find(ptr);
+        const std::int64_t old_count = it == old_refs.strings.end() ? 0 : it->second;
+        for (std::int64_t n = old_count; n < new_count; ++n) {
+          asCString str;
+          asUINT length = 0;
+          if (engine->stringFactory->GetRawStringData(ptr, nullptr, &length) < 0)
+            continue;
+          str.SetLength(length);
+          engine->stringFactory->GetRawStringData(ptr, str.AddressOf(), &length);
+          void* replacement =
+              const_cast<void*>(engine->stringFactory->GetStringConstant(str.AddressOf(), length));
+          if (replacement != nullptr && replacement != ptr)
+            string_replacements[ptr].push_back(replacement);
+        }
+        for (std::int64_t n = new_count; n < old_count; ++n)
+          engine->stringFactory->ReleaseStringConstant(ptr);
+      }
+      for (const auto& [ptr, old_count] : old_refs.strings) {
+        if (new_refs.strings.find(ptr) != new_refs.strings.end())
+          continue;
+        for (std::int64_t n = 0; n < old_count; ++n)
+          engine->stringFactory->ReleaseStringConstant(ptr);
+      }
+    }
+
+    if (!string_replacements.empty()) {
+      std::unordered_map<void*, std::size_t> next_replacement;
+      for (asUINT n = 0; n < new_length;) {
+        const auto op = static_cast<AngelScript::asEBCInstr>(*reinterpret_cast<const asBYTE*>(&new_code[n]));
+        if (static_cast<asUINT>(op) >= AngelScript::asBC_MAXBYTECODE)
+          break;
+        const auto size = AngelScript::asBCTypeSize[AngelScript::asBCInfo[static_cast<asUINT>(op)].type];
+        if (size <= 0 || n + static_cast<asUINT>(size) > new_length)
+          break;
+        switch (op) {
+        case AngelScript::asBC_PGA:
+        case AngelScript::asBC_PshGPtr:
+        case AngelScript::asBC_LDG:
+        case AngelScript::asBC_PshG4:
+        case AngelScript::asBC_LdGRdR4:
+        case AngelScript::asBC_CpyGtoV4:
+        case AngelScript::asBC_CpyVtoG4:
+        case AngelScript::asBC_SetG4: {
+          auto* ptr = reinterpret_cast<void*>(asBC_PTRARG(&new_code[n]));
+          const auto replacement_it = string_replacements.find(ptr);
+          if (replacement_it != string_replacements.end()) {
+            auto& next = next_replacement[ptr];
+            if (next < replacement_it->second.size())
+              asBC_PTRARG(&new_code[n]) =
+                  static_cast<asPWORD>(reinterpret_cast<asPWORD>(replacement_it->second[next++]));
+          }
+          break;
+        }
+        default:
+          break;
+        }
+        n += static_cast<asUINT>(size);
+      }
+    }
+  }
+
   void TransformByteCode(AngelScript::asIScriptFunction* func) {
     if (func == nullptr)
       return;
@@ -1365,10 +1637,6 @@ namespace base::asjit {
 
     for (int pass = 0; pass < 8; ++pass) {
       if (!InlinePass(script_func, script_func->engine))
-        break;
-    }
-    for (int pass = 0; pass < 16; ++pass) {
-      if (!UnrollPass(script_func, script_func->engine))
         break;
     }
     for (int pass = 0; pass < 16; ++pass) {

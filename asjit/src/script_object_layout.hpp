@@ -31,12 +31,20 @@ namespace base::asjit {
         auto* probe = reinterpret_cast<ScriptObjectProbe*>(storage);
         return static_cast<std::int32_t>(reinterpret_cast<unsigned char*>(&probe->isDestructCalled) - storage);
       }
+
+      static std::int32_t ExtraOffset() noexcept {
+        alignas(ScriptObjectProbe) unsigned char storage[sizeof(ScriptObjectProbe)];
+        auto* probe = reinterpret_cast<ScriptObjectProbe*>(storage);
+        return static_cast<std::int32_t>(reinterpret_cast<unsigned char*>(&probe->extra) - storage);
+      }
     };
   } // namespace detail
 
   inline const std::int32_t kOffScriptObjectRefCount = detail::ScriptObjectProbe::RefCountOffset();
   // gcFlag and hasRefCountReachedZero are the two low bits of the byte before isDestructCalled.
   inline const std::int32_t kOffScriptObjectFlags = detail::ScriptObjectProbe::IsDestructCalledOffset() - 1;
+  inline const std::int32_t kOffScriptObjectIsDestructCalled = detail::ScriptObjectProbe::IsDestructCalledOffset();
+  inline const std::int32_t kOffScriptObjectExtra = detail::ScriptObjectProbe::ExtraOffset();
   inline constexpr unsigned char kScriptObjectGcFlag = 1u;
   inline constexpr unsigned char kScriptObjectHasReachedZero = 2u;
 } // namespace base::asjit

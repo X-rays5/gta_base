@@ -133,6 +133,29 @@ namespace base::asjit {
     [[nodiscard]] constexpr std::uint32_t FloatBits(float value) noexcept {
       return std::bit_cast<std::uint32_t>(value);
     }
+
+    [[nodiscard]] unsigned VexBinaryId(unsigned legacy_id) noexcept {
+      switch (legacy_id) {
+      case asmjit::x86::Inst::kIdAddss:
+        return asmjit::x86::Inst::kIdVaddss;
+      case asmjit::x86::Inst::kIdSubss:
+        return asmjit::x86::Inst::kIdVsubss;
+      case asmjit::x86::Inst::kIdMulss:
+        return asmjit::x86::Inst::kIdVmulss;
+      case asmjit::x86::Inst::kIdDivss:
+        return asmjit::x86::Inst::kIdVdivss;
+      case asmjit::x86::Inst::kIdAddsd:
+        return asmjit::x86::Inst::kIdVaddsd;
+      case asmjit::x86::Inst::kIdSubsd:
+        return asmjit::x86::Inst::kIdVsubsd;
+      case asmjit::x86::Inst::kIdMulsd:
+        return asmjit::x86::Inst::kIdVmulsd;
+      case asmjit::x86::Inst::kIdDivsd:
+        return asmjit::x86::Inst::kIdVdivsd;
+      default:
+        return legacy_id;
+      }
+    }
   } // namespace
 
   std::int32_t Emitter::VarDisp(std::int32_t var) noexcept {
@@ -543,6 +566,26 @@ namespace base::asjit {
       else
         a_.emit(asmjit::x86::Inst::kIdMovss, target, VarOpF32(source));
     };
+    if (abi_.avx && dst_xmm) {
+      const unsigned vex = VexBinaryId(inst_id);
+      if (constant_is_rhs || commutative) {
+        const auto* source_promoted = Promoted(source);
+        if (source_promoted != nullptr && source_promoted->is_xmm) {
+          a_.emit(vex, dst_promoted->vec, source_promoted->vec, constant);
+          return;
+        }
+        load_source(dst_promoted->vec);
+        a_.emit(vex, dst_promoted->vec, dst_promoted->vec, constant);
+        return;
+      }
+      a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, constant);
+      const auto* rhs_promoted = Promoted(rhs);
+      if (rhs_promoted != nullptr && rhs_promoted->is_xmm)
+        a_.emit(vex, dst_promoted->vec, asmjit::x86::xmm0, rhs_promoted->vec);
+      else
+        a_.emit(vex, dst_promoted->vec, asmjit::x86::xmm0, VarOpF32(rhs));
+      return;
+    }
     if ((constant_is_rhs || commutative) && dst_xmm && dst == source) {
       a_.emit(inst_id, dst_promoted->vec, constant);
       return;
@@ -579,6 +622,26 @@ namespace base::asjit {
       else
         a_.emit(asmjit::x86::Inst::kIdMovsd, target, VarOpF64(source));
     };
+    if (abi_.avx && dst_xmm) {
+      const unsigned vex = VexBinaryId(inst_id);
+      if (constant_is_rhs || commutative) {
+        const auto* source_promoted = Promoted(source);
+        if (source_promoted != nullptr && source_promoted->is_xmm) {
+          a_.emit(vex, dst_promoted->vec, source_promoted->vec, constant);
+          return;
+        }
+        load_source(dst_promoted->vec);
+        a_.emit(vex, dst_promoted->vec, dst_promoted->vec, constant);
+        return;
+      }
+      a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm0, constant);
+      const auto* rhs_promoted = Promoted(rhs);
+      if (rhs_promoted != nullptr && rhs_promoted->is_xmm)
+        a_.emit(vex, dst_promoted->vec, asmjit::x86::xmm0, rhs_promoted->vec);
+      else
+        a_.emit(vex, dst_promoted->vec, asmjit::x86::xmm0, VarOpF64(rhs));
+      return;
+    }
     if ((constant_is_rhs || commutative) && dst_xmm && dst == source) {
       a_.emit(inst_id, dst_promoted->vec, constant);
       return;
@@ -629,6 +692,117 @@ namespace base::asjit {
       a_.emit(asmjit::x86::Inst::kIdMovaps, VarOpF64(dst), asmjit::x86::xmm0);
     else
       a_.emit(asmjit::x86::Inst::kIdMovsd, VarOpF64(dst), asmjit::x86::xmm0);
+  }
+
+  void Emitter::FoldAddSubImmediate32(std::int32_t dst, std::int32_t src, std::int32_t imm, bool add) {
+    const unsigned id = add ? asmjit::x86::Inst::kIdAdd : asmjit::x86::Inst::kIdSub;
+    const auto* dst_promoted = Promoted(dst);
+    const bool dst_is_gpr = dst_promoted != nullptr && !dst_promoted->is_xmm;
+    if (dst_is_gpr) {
+      if (dst != src)
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), VarOp32(src));
+      a_.emit(id, VarOp32(dst), asmjit::Imm(imm));
+      return;
+    }
+    if (dst == src) {
+      a_.emit(id, VarOp32(dst), asmjit::Imm(imm));
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch32, VarOp32(src));
+    a_.emit(id, kScratch32, asmjit::Imm(imm));
+    if (dst_promoted != nullptr && dst_promoted->is_xmm)
+      a_.emit(asmjit::x86::Inst::kIdMovd, dst_promoted->vec, kScratch32);
+    else
+      a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), kScratch32);
+  }
+
+  void Emitter::FoldCopyVar32(std::int32_t dst, std::int32_t src) {
+    if (dst == src)
+      return;
+    const auto* dst_promoted = Promoted(dst);
+    const auto* src_promoted = Promoted(src);
+    if (dst_promoted != nullptr && dst_promoted->is_xmm) {
+      if (src_promoted != nullptr && src_promoted->is_xmm)
+        a_.emit(asmjit::x86::Inst::kIdMovaps, dst_promoted->vec, src_promoted->vec);
+      else if (src_promoted != nullptr)
+        a_.emit(asmjit::x86::Inst::kIdMovd, dst_promoted->vec, src_promoted->reg.r32());
+      else
+        a_.emit(asmjit::x86::Inst::kIdMovd, dst_promoted->vec, Var32(src));
+    } else if (src_promoted != nullptr && src_promoted->is_xmm) {
+      if (dst_promoted != nullptr)
+        a_.emit(asmjit::x86::Inst::kIdMovd, dst_promoted->reg.r32(), src_promoted->vec);
+      else
+        a_.emit(asmjit::x86::Inst::kIdMovd, Var32(dst), src_promoted->vec);
+    } else if (dst_promoted != nullptr || src_promoted != nullptr) {
+      a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(dst), VarOp32(src));
+    } else {
+      a_.mov(kScratch32, Var32(src));
+      a_.mov(Var32(dst), kScratch32);
+    }
+  }
+
+  void Emitter::FoldCopyVar64(std::int32_t dst, std::int32_t src) {
+    if (dst == src)
+      return;
+    const auto* dst_promoted = Promoted(dst);
+    const auto* src_promoted = Promoted(src);
+    if (dst_promoted != nullptr && dst_promoted->is_xmm) {
+      if (src_promoted != nullptr && src_promoted->is_xmm)
+        a_.emit(asmjit::x86::Inst::kIdMovaps, dst_promoted->vec, src_promoted->vec);
+      else if (src_promoted != nullptr)
+        a_.emit(asmjit::x86::Inst::kIdMovq, dst_promoted->vec, src_promoted->reg);
+      else
+        a_.emit(asmjit::x86::Inst::kIdMovq, dst_promoted->vec, Var64(src));
+    } else if (src_promoted != nullptr && src_promoted->is_xmm) {
+      if (dst_promoted != nullptr)
+        a_.emit(asmjit::x86::Inst::kIdMovq, dst_promoted->reg, src_promoted->vec);
+      else
+        a_.emit(asmjit::x86::Inst::kIdMovq, Var64(dst), src_promoted->vec);
+    } else if (dst_promoted != nullptr || src_promoted != nullptr) {
+      a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), VarOp64(src));
+    } else {
+      a_.mov(kScratch64, Var64(src));
+      a_.mov(Var64(dst), kScratch64);
+    }
+  }
+
+  void Emitter::FoldAddSubImmediate64(std::int32_t dst, std::int32_t src, std::int64_t imm, bool add) {
+    const unsigned id = add ? asmjit::x86::Inst::kIdAdd : asmjit::x86::Inst::kIdSub;
+    const bool fits_imm32 = imm >= std::numeric_limits<std::int32_t>::min() &&
+                            imm <= std::numeric_limits<std::int32_t>::max();
+    const auto* dst_promoted = Promoted(dst);
+    const bool dst_is_gpr = dst_promoted != nullptr && !dst_promoted->is_xmm;
+    if (dst_is_gpr) {
+      if (dst != src)
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), VarOp64(src));
+      if (fits_imm32) {
+        a_.emit(id, VarOp64(dst), asmjit::Imm(static_cast<std::int32_t>(imm)));
+      } else {
+        a_.mov(kScratch2_64, asmjit::Imm(static_cast<std::uint64_t>(imm)));
+        a_.emit(id, VarOp64(dst), kScratch2_64);
+      }
+      return;
+    }
+    if (dst == src) {
+      if (fits_imm32) {
+        a_.emit(id, VarOp64(dst), asmjit::Imm(static_cast<std::int32_t>(imm)));
+      } else {
+        a_.mov(kScratch2_64, asmjit::Imm(static_cast<std::uint64_t>(imm)));
+        a_.emit(id, VarOp64(dst), kScratch2_64);
+      }
+      return;
+    }
+    a_.emit(asmjit::x86::Inst::kIdMov, kScratch64, VarOp64(src));
+    if (fits_imm32) {
+      a_.emit(id, kScratch64, asmjit::Imm(static_cast<std::int32_t>(imm)));
+    } else {
+      a_.mov(kScratch2_64, asmjit::Imm(static_cast<std::uint64_t>(imm)));
+      a_.emit(id, kScratch64, kScratch2_64);
+    }
+    if (dst_promoted != nullptr && dst_promoted->is_xmm)
+      a_.emit(asmjit::x86::Inst::kIdMovq, dst_promoted->vec, kScratch64);
+    else
+      a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(dst), kScratch64);
   }
 
   void Emitter::FoldMultiplyImmediate64(std::int32_t dst, std::int32_t src, std::uint64_t imm) {
@@ -769,8 +943,12 @@ namespace base::asjit {
   void Emitter::StoreVarImm32(std::int32_t var, std::uint32_t imm) {
     if (const auto* promoted = Promoted(var)) {
       if (promoted->is_xmm) {
-        a_.mov(kScratch32, asmjit::Imm(imm));
-        a_.emit(asmjit::x86::Inst::kIdMovd, promoted->vec, kScratch32);
+        if (abi_.constants != nullptr) {
+          a_.emit(asmjit::x86::Inst::kIdMovss, promoted->vec, abi_.constants->Intern(a_, imm, 4));
+        } else {
+          a_.mov(kScratch32, asmjit::Imm(imm));
+          a_.emit(asmjit::x86::Inst::kIdMovd, promoted->vec, kScratch32);
+        }
       } else {
         a_.emit(asmjit::x86::Inst::kIdMov, promoted->reg.r32(), asmjit::Imm(imm));
       }
@@ -782,11 +960,22 @@ namespace base::asjit {
   void Emitter::StoreVarImm64(std::int32_t var, std::uint64_t imm) {
     if (const auto* promoted = Promoted(var)) {
       if (promoted->is_xmm) {
-        a_.mov(kScratch64, asmjit::Imm(imm));
-        a_.emit(asmjit::x86::Inst::kIdMovq, promoted->vec, kScratch64);
+        if (abi_.constants != nullptr) {
+          a_.emit(asmjit::x86::Inst::kIdMovsd, promoted->vec, abi_.constants->Intern(a_, imm, 8));
+        } else {
+          a_.mov(kScratch64, asmjit::Imm(imm));
+          a_.emit(asmjit::x86::Inst::kIdMovq, promoted->vec, kScratch64);
+        }
       } else {
         a_.emit(asmjit::x86::Inst::kIdMov, promoted->reg, asmjit::Imm(imm));
       }
+      return;
+    }
+    const auto signed_imm = static_cast<std::int64_t>(imm);
+    if (signed_imm >= std::numeric_limits<std::int32_t>::min() &&
+        signed_imm <= std::numeric_limits<std::int32_t>::max()) {
+      a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::qword_ptr(abi_.fp, VarDisp(var)),
+              asmjit::Imm(static_cast<std::int32_t>(signed_imm)));
       return;
     }
     a_.mov(kScratch64, asmjit::Imm(imm));
@@ -1035,6 +1224,29 @@ namespace base::asjit {
   void Emitter::EmitFloatBinary32(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
                                   bool commutative) {
     const bool dst_is_xmm = IsXmmPromoted(dst);
+    if (abi_.avx && dst_is_xmm) {
+      const auto* dst_p = Promoted(dst);
+      const auto* lhs_p = Promoted(lhs);
+      const auto* rhs_p = Promoted(rhs);
+      const auto rhs_op = VarOpF32(rhs);
+      const auto lhs_op = VarOpF32(lhs);
+      const unsigned vex = VexBinaryId(inst_id);
+      if (lhs_p != nullptr && lhs_p->is_xmm) {
+        a_.emit(vex, dst_p->vec, lhs_p->vec, rhs_op);
+        return;
+      }
+      if (commutative && rhs_p != nullptr && rhs_p->is_xmm) {
+        a_.emit(vex, dst_p->vec, rhs_p->vec, lhs_op);
+        return;
+      }
+      if (lhs_p != nullptr && !lhs_p->is_xmm) {
+        a_.emit(asmjit::x86::Inst::kIdMovd, asmjit::x86::xmm0, lhs_p->reg.r32());
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, lhs_op);
+      }
+      a_.emit(vex, dst_p->vec, asmjit::x86::xmm0, rhs_op);
+      return;
+    }
     if (dst_is_xmm && dst == lhs) {
       a_.emit(inst_id, VarOpF32(dst), VarOpF32(rhs));
       return;
@@ -1060,6 +1272,29 @@ namespace base::asjit {
   void Emitter::EmitFloatBinary64(unsigned inst_id, std::int32_t dst, std::int32_t lhs, std::int32_t rhs,
                                   bool commutative) {
     const bool dst_is_xmm = IsXmmPromoted(dst);
+    if (abi_.avx && dst_is_xmm) {
+      const auto* dst_p = Promoted(dst);
+      const auto* lhs_p = Promoted(lhs);
+      const auto* rhs_p = Promoted(rhs);
+      const auto rhs_op = VarOpF64(rhs);
+      const auto lhs_op = VarOpF64(lhs);
+      const unsigned vex = VexBinaryId(inst_id);
+      if (lhs_p != nullptr && lhs_p->is_xmm) {
+        a_.emit(vex, dst_p->vec, lhs_p->vec, rhs_op);
+        return;
+      }
+      if (commutative && rhs_p != nullptr && rhs_p->is_xmm) {
+        a_.emit(vex, dst_p->vec, rhs_p->vec, lhs_op);
+        return;
+      }
+      if (lhs_p != nullptr && !lhs_p->is_xmm) {
+        a_.emit(asmjit::x86::Inst::kIdMovq, asmjit::x86::xmm0, lhs_p->reg);
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm0, lhs_op);
+      }
+      a_.emit(vex, dst_p->vec, asmjit::x86::xmm0, rhs_op);
+      return;
+    }
     if (dst_is_xmm && dst == lhs) {
       a_.emit(inst_id, VarOpF64(dst), VarOpF64(rhs));
       return;
@@ -1771,6 +2006,20 @@ namespace base::asjit {
     case AngelScript::asBC_NOT: {
       // Tests only the low *byte*, then clears the rest of the dword. Clearing it matters: the value
       // register would otherwise keep a non-zero bit above the result.
+      if (const auto* promoted = Promoted(ins.var0()); promoted != nullptr) {
+        if (promoted->is_xmm) {
+          a_.movd(kScratch32, promoted->vec);
+          a_.test(asmjit::x86::al, asmjit::x86::al);
+          a_.sete(asmjit::x86::al);
+          a_.movzx(kScratch32, asmjit::x86::al);
+          a_.movd(promoted->vec, kScratch32);
+        } else {
+          a_.test(promoted->reg.r8(), promoted->reg.r8());
+          a_.sete(promoted->reg.r8());
+          a_.movzx(promoted->reg.r32(), promoted->reg.r8());
+        }
+        return Outcome::Translated;
+      }
       a_.cmp(Var8(ins.var0()), 0);
       a_.sete(asmjit::x86::al);
       a_.movzx(kScratch32, asmjit::x86::al);
@@ -2064,7 +2313,14 @@ namespace base::asjit {
 
       *out_fault = a_.new_label();
       asmjit::Label ordered = a_.new_label();
-      if (wide) {
+      const bool divisor_xmm = IsXmmPromoted(ins.var2());
+      if (divisor_xmm && abi_.constants != nullptr) {
+        const auto zero = abi_.constants->Intern(a_, 0, wide ? 8 : 4);
+        if (wide)
+          a_.emit(asmjit::x86::Inst::kIdUcomisd, divisor, zero);
+        else
+          a_.emit(asmjit::x86::Inst::kIdUcomiss, divisor, zero);
+      } else if (wide) {
         a_.xorpd(asmjit::x86::xmm1, asmjit::x86::xmm1);
         a_.emit(asmjit::x86::Inst::kIdUcomisd, asmjit::x86::xmm1, divisor);
       } else {
@@ -2075,44 +2331,69 @@ namespace base::asjit {
       a_.je(*out_fault);
       a_.bind(ordered);
 
-      if (wide) {
-        if (IsXmmPromoted(ins.var1()))
-          a_.emit(asmjit::x86::Inst::kIdMovaps, asmjit::x86::xmm0, dividend);
-        else
-          a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm0, dividend);
-        if (remainder) {
-          if (IsXmmPromoted(ins.var2()))
-            a_.emit(asmjit::x86::Inst::kIdMovaps, asmjit::x86::xmm1, divisor);
+      const bool dst_xmm = IsXmmPromoted(ins.var0());
+      const bool dividend_xmm = IsXmmPromoted(ins.var1());
+      const auto load_into = [&](const asmjit::x86::Vec& target, const asmjit::Operand& source, bool xmm) {
+        if (wide) {
+          if (xmm)
+            a_.emit(asmjit::x86::Inst::kIdMovaps, target, source);
           else
-            a_.emit(asmjit::x86::Inst::kIdMovsd, asmjit::x86::xmm1, divisor);
-          a_.mov(kScratch64, asmjit::Imm(reinterpret_cast<std::uint64_t>(static_cast<double (*)(double, double)>(&std::fmod))));
-          a_.call(kScratch64);
+            a_.emit(asmjit::x86::Inst::kIdMovsd, target, source);
         } else {
-          a_.emit(asmjit::x86::Inst::kIdDivsd, asmjit::x86::xmm0, divisor);
+          if (xmm)
+            a_.emit(asmjit::x86::Inst::kIdMovaps, target, source);
+          else
+            a_.emit(asmjit::x86::Inst::kIdMovss, target, source);
         }
-        if (IsXmmPromoted(ins.var0()))
-          a_.emit(asmjit::x86::Inst::kIdMovaps, quotient, asmjit::x86::xmm0);
+      };
+      const auto store_from = [&](const asmjit::Operand& dest, const asmjit::x86::Vec& source, bool xmm) {
+        if (wide) {
+          if (xmm)
+            a_.emit(asmjit::x86::Inst::kIdMovaps, dest, source);
+          else
+            a_.emit(asmjit::x86::Inst::kIdMovsd, dest, source);
+        } else {
+          if (xmm)
+            a_.emit(asmjit::x86::Inst::kIdMovaps, dest, source);
+          else
+            a_.emit(asmjit::x86::Inst::kIdMovss, dest, source);
+        }
+      };
+
+      if (remainder) {
+        load_into(asmjit::x86::xmm0, dividend, dividend_xmm);
+        load_into(asmjit::x86::xmm1, divisor, divisor_xmm);
+        const std::uint64_t routine =
+            wide ? reinterpret_cast<std::uint64_t>(static_cast<double (*)(double, double)>(&std::fmod))
+                 : reinterpret_cast<std::uint64_t>(static_cast<float (*)(float, float)>(&std::fmodf));
+        a_.mov(kScratch64, asmjit::Imm(routine));
+        a_.call(kScratch64);
+        store_from(quotient, asmjit::x86::xmm0, dst_xmm);
+      } else if (dst_xmm && ins.var0() == ins.var1()) {
+        if (wide)
+          a_.emit(asmjit::x86::Inst::kIdDivsd, quotient, divisor);
         else
-          a_.emit(asmjit::x86::Inst::kIdMovsd, quotient, asmjit::x86::xmm0);
+          a_.emit(asmjit::x86::Inst::kIdDivss, quotient, divisor);
+      } else if (dst_xmm && ins.var0() != ins.var2()) {
+        load_into(Promoted(ins.var0())->vec, dividend, dividend_xmm);
+        if (wide)
+          a_.emit(asmjit::x86::Inst::kIdDivsd, quotient, divisor);
+        else
+          a_.emit(asmjit::x86::Inst::kIdDivss, quotient, divisor);
+      } else if (dst_xmm) {
+        load_into(asmjit::x86::xmm0, dividend, dividend_xmm);
+        if (wide)
+          a_.emit(asmjit::x86::Inst::kIdDivsd, asmjit::x86::xmm0, quotient);
+        else
+          a_.emit(asmjit::x86::Inst::kIdDivss, asmjit::x86::xmm0, quotient);
+        store_from(quotient, asmjit::x86::xmm0, true);
       } else {
-        if (IsXmmPromoted(ins.var1()))
-          a_.emit(asmjit::x86::Inst::kIdMovaps, asmjit::x86::xmm0, dividend);
+        load_into(asmjit::x86::xmm0, dividend, dividend_xmm);
+        if (wide)
+          a_.emit(asmjit::x86::Inst::kIdDivsd, asmjit::x86::xmm0, divisor);
         else
-          a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm0, dividend);
-        if (remainder) {
-          if (IsXmmPromoted(ins.var2()))
-            a_.emit(asmjit::x86::Inst::kIdMovaps, asmjit::x86::xmm1, divisor);
-          else
-            a_.emit(asmjit::x86::Inst::kIdMovss, asmjit::x86::xmm1, divisor);
-          a_.mov(kScratch64, asmjit::Imm(reinterpret_cast<std::uint64_t>(static_cast<float (*)(float, float)>(&std::fmodf))));
-          a_.call(kScratch64);
-        } else {
           a_.emit(asmjit::x86::Inst::kIdDivss, asmjit::x86::xmm0, divisor);
-        }
-        if (IsXmmPromoted(ins.var0()))
-          a_.emit(asmjit::x86::Inst::kIdMovaps, quotient, asmjit::x86::xmm0);
-        else
-          a_.emit(asmjit::x86::Inst::kIdMovss, quotient, asmjit::x86::xmm0);
+        store_from(quotient, asmjit::x86::xmm0, false);
       }
       return Outcome::TranslatedWithFaultRoute;
     }
@@ -2240,11 +2521,11 @@ namespace base::asjit {
       a_.lea(asmjit::x86::r8, asmjit::x86::byte_ptr(asmjit::x86::rsp));
 
       if (wide) {
-        a_.mov(kScratch2_64, Var64(ins.var1()));
-        a_.mov(asmjit::x86::rdx, Var64(ins.var2()));
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch2_64, VarOp64(ins.var1()));
+        a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::rdx, VarOp64(ins.var2()));
       } else {
-        a_.mov(kScratch2_32, Var32(ins.var1()));
-        a_.mov(asmjit::x86::edx, Var32(ins.var2()));
+        a_.emit(asmjit::x86::Inst::kIdMov, kScratch2_32, VarOp32(ins.var1()));
+        a_.emit(asmjit::x86::Inst::kIdMov, asmjit::x86::edx, VarOp32(ins.var2()));
       }
 
       a_.mov(kScratch64, asmjit::Imm(routine));
@@ -2261,9 +2542,9 @@ namespace base::asjit {
       // The result is stored only on the path that keeps it. On the fault path the interpreter's
       // re-run does the store, and doing it twice would be harmless here only by accident.
       if (wide)
-        a_.mov(Var64(ins.var0()), kScratch64);
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp64(ins.var0()), kScratch64);
       else
-        a_.mov(Var32(ins.var0()), kScratch32);
+        a_.emit(asmjit::x86::Inst::kIdMov, VarOp32(ins.var0()), kScratch32);
       return Outcome::TranslatedWithFaultRoute;
     }
 
@@ -2380,9 +2661,8 @@ namespace base::asjit {
         a_.movd(promoted->reg.r32(), asmjit::x86::xmm0);
       } else {
         a_.movd(kScratch32, promoted->vec);
-        a_.pxor(asmjit::x86::xmm0, asmjit::x86::xmm0);
-        a_.cvtsi2ss(asmjit::x86::xmm0, kScratch32);
-        a_.movaps(promoted->vec, asmjit::x86::xmm0);
+        a_.pxor(promoted->vec, promoted->vec);
+        a_.cvtsi2ss(promoted->vec, kScratch32);
       }
       return Outcome::Translated;
     }
@@ -2398,8 +2678,7 @@ namespace base::asjit {
         a_.movd(asmjit::x86::xmm0, promoted->reg.r32());
         a_.cvttss2si(promoted->reg.r32(), asmjit::x86::xmm0);
       } else {
-        a_.movaps(asmjit::x86::xmm0, promoted->vec);
-        a_.cvttss2si(kScratch32, asmjit::x86::xmm0);
+        a_.cvttss2si(kScratch32, promoted->vec);
         a_.movd(promoted->vec, kScratch32);
       }
       return Outcome::Translated;
@@ -2407,20 +2686,20 @@ namespace base::asjit {
 
     case AngelScript::asBC_uTOf: {
       // `cvtsi2ss` is signed, so an unsigned source has to go through a 64-bit register where every
-      // 32-bit unsigned value is representable. Loading into a 32-bit register zero-extends it.
+      // 32-bit unsigned value is representable.
       const auto* promoted = Promoted(ins.var0());
       if (promoted == nullptr) {
         a_.mov(kScratch32, Var32(ins.var0()));
         a_.cvtsi2ss(asmjit::x86::xmm0, kScratch64);
         a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
       } else if (!promoted->is_xmm) {
-        a_.mov(kScratch32, promoted->reg.r32());
-        a_.cvtsi2ss(asmjit::x86::xmm0, kScratch64);
+        a_.pxor(asmjit::x86::xmm0, asmjit::x86::xmm0);
+        a_.cvtsi2ss(asmjit::x86::xmm0, promoted->reg);
         a_.movd(promoted->reg.r32(), asmjit::x86::xmm0);
       } else {
         a_.movd(kScratch32, promoted->vec);
-        a_.cvtsi2ss(asmjit::x86::xmm0, kScratch64);
-        a_.movaps(promoted->vec, asmjit::x86::xmm0);
+        a_.pxor(promoted->vec, promoted->vec);
+        a_.cvtsi2ss(promoted->vec, kScratch64);
       }
       return Outcome::Translated;
     }
@@ -2476,63 +2755,139 @@ namespace base::asjit {
     }
 
     case AngelScript::asBC_iTOd: {
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
-        a_.cvtsi2sd(asmjit::x86::xmm0, Var32(ins.var1()));
-        a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      const auto convert_into = [&](const asmjit::x86::Vec& target) {
+        a_.pxor(target, target);
+        if (src != nullptr && !src->is_xmm) {
+          a_.emit(asmjit::x86::Inst::kIdCvtsi2sd, target, src->reg.r32());
+        } else if (src != nullptr) {
+          a_.movd(kScratch32, src->vec);
+          a_.emit(asmjit::x86::Inst::kIdCvtsi2sd, target, kScratch32);
+        } else {
+          a_.emit(asmjit::x86::Inst::kIdCvtsi2sd, target,
+                  asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+        }
+      };
+      if (dst != nullptr && dst->is_xmm) {
+        convert_into(dst->vec);
       } else {
-        LoadVarBits32(ins.var1(), kScratch64);
-        a_.cvtsi2sd(asmjit::x86::xmm0, kScratch32);
-        StoreFloatBits64(ins.var0(), asmjit::x86::xmm0);
+        convert_into(asmjit::x86::xmm0);
+        if (dst != nullptr)
+          a_.movq(dst->reg, asmjit::x86::xmm0);
+        else
+          a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
       }
       return Outcome::Translated;
     }
 
     case AngelScript::asBC_uTOd: {
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      if (src != nullptr && !src->is_xmm)
+        a_.mov(kScratch32, src->reg.r32());
+      else if (src != nullptr)
+        a_.movd(kScratch32, src->vec);
+      else
         a_.mov(kScratch32, Var32(ins.var1()));
-        a_.cvtsi2sd(asmjit::x86::xmm0, kScratch64);
-        a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
+      if (dst != nullptr && dst->is_xmm) {
+        a_.pxor(dst->vec, dst->vec);
+        a_.emit(asmjit::x86::Inst::kIdCvtsi2sd, dst->vec, kScratch64);
       } else {
-        LoadVarBits32(ins.var1(), kScratch64);
-        a_.cvtsi2sd(asmjit::x86::xmm0, kScratch64);
-        StoreFloatBits64(ins.var0(), asmjit::x86::xmm0);
+        a_.pxor(asmjit::x86::xmm0, asmjit::x86::xmm0);
+        a_.emit(asmjit::x86::Inst::kIdCvtsi2sd, asmjit::x86::xmm0, kScratch64);
+        if (dst != nullptr)
+          a_.movq(dst->reg, asmjit::x86::xmm0);
+        else
+          a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
       }
       return Outcome::Translated;
     }
 
     case AngelScript::asBC_fTOd: {
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
-        a_.cvtss2sd(asmjit::x86::xmm0, Var32(ins.var1()));
-        a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      const auto convert_into = [&](const asmjit::x86::Vec& target) {
+        if (src != nullptr && src->is_xmm) {
+          if (target != src->vec)
+            a_.movaps(target, src->vec);
+          a_.emit(asmjit::x86::Inst::kIdCvtss2sd, target, target);
+        } else if (src != nullptr) {
+          a_.movd(target, src->reg.r32());
+          a_.emit(asmjit::x86::Inst::kIdCvtss2sd, target, target);
+        } else {
+          a_.movss(target, asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+          a_.emit(asmjit::x86::Inst::kIdCvtss2sd, target, target);
+        }
+      };
+      if (dst != nullptr && dst->is_xmm) {
+        convert_into(dst->vec);
       } else {
-        LoadFloatBits32(ins.var1(), asmjit::x86::xmm0);
-        a_.cvtss2sd(asmjit::x86::xmm0, asmjit::x86::xmm0);
-        StoreFloatBits64(ins.var0(), asmjit::x86::xmm0);
+        convert_into(asmjit::x86::xmm0);
+        if (dst != nullptr)
+          a_.movq(dst->reg, asmjit::x86::xmm0);
+        else
+          a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
       }
       return Outcome::Translated;
     }
 
     case AngelScript::asBC_dTOi:
     case AngelScript::asBC_dTOu: {
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
-        a_.cvttsd2si(kScratch32, Var64(ins.var1()));
-        a_.mov(Var32(ins.var0()), kScratch32);
-      } else {
-        LoadFloatBits64(ins.var1(), asmjit::x86::xmm0);
-        a_.cvttsd2si(kScratch32, asmjit::x86::xmm0);
-        StoreVarBits32(ins.var0(), kScratch64);
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      if (dst != nullptr && !dst->is_xmm) {
+        if (src != nullptr && src->is_xmm) {
+          a_.emit(asmjit::x86::Inst::kIdCvttsd2si, dst->reg.r32(), src->vec);
+        } else if (src != nullptr) {
+          a_.movq(asmjit::x86::xmm0, src->reg);
+          a_.emit(asmjit::x86::Inst::kIdCvttsd2si, dst->reg.r32(), asmjit::x86::xmm0);
+        } else {
+          a_.emit(asmjit::x86::Inst::kIdCvttsd2si, dst->reg.r32(),
+                  asmjit::x86::qword_ptr(abi_.fp, VarDisp(ins.var1())));
+        }
+        return Outcome::Translated;
       }
+      if (src != nullptr && src->is_xmm) {
+        a_.emit(asmjit::x86::Inst::kIdCvttsd2si, kScratch32, src->vec);
+      } else if (src != nullptr) {
+        a_.movq(asmjit::x86::xmm0, src->reg);
+        a_.emit(asmjit::x86::Inst::kIdCvttsd2si, kScratch32, asmjit::x86::xmm0);
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdCvttsd2si, kScratch32,
+                asmjit::x86::qword_ptr(abi_.fp, VarDisp(ins.var1())));
+      }
+      if (dst != nullptr)
+        a_.movd(dst->vec, kScratch32);
+      else
+        a_.mov(Var32(ins.var0()), kScratch32);
       return Outcome::Translated;
     }
 
     case AngelScript::asBC_dTOf: {
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
-        a_.cvtsd2ss(asmjit::x86::xmm0, Var64(ins.var1()));
-        a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      const auto convert_into = [&](const asmjit::x86::Vec& target) {
+        if (src != nullptr && src->is_xmm) {
+          if (target != src->vec)
+            a_.movaps(target, src->vec);
+          a_.emit(asmjit::x86::Inst::kIdCvtsd2ss, target, target);
+        } else if (src != nullptr) {
+          a_.movq(target, src->reg);
+          a_.emit(asmjit::x86::Inst::kIdCvtsd2ss, target, target);
+        } else {
+          a_.movsd(target, asmjit::x86::qword_ptr(abi_.fp, VarDisp(ins.var1())));
+          a_.emit(asmjit::x86::Inst::kIdCvtsd2ss, target, target);
+        }
+      };
+      if (dst != nullptr && dst->is_xmm) {
+        convert_into(dst->vec);
       } else {
-        LoadFloatBits64(ins.var1(), asmjit::x86::xmm0);
-        a_.cvtsd2ss(asmjit::x86::xmm0, asmjit::x86::xmm0);
-        StoreFloatBits32(ins.var0(), asmjit::x86::xmm0);
+        convert_into(asmjit::x86::xmm0);
+        if (dst != nullptr)
+          a_.movd(dst->reg.r32(), asmjit::x86::xmm0);
+        else
+          a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
       }
       return Outcome::Translated;
     }
@@ -2542,6 +2897,10 @@ namespace base::asjit {
       if (promoted == nullptr) {
         a_.cvtsi2sd(asmjit::x86::xmm0, Var64(ins.var0()));
         a_.movsd(Var64(ins.var0()), asmjit::x86::xmm0);
+      } else if (!promoted->is_xmm) {
+        a_.pxor(asmjit::x86::xmm0, asmjit::x86::xmm0);
+        a_.cvtsi2sd(asmjit::x86::xmm0, promoted->reg);
+        a_.movq(promoted->reg, asmjit::x86::xmm0);
       } else {
         LoadVarBits64(ins.var0(), kScratch64);
         a_.cvtsi2sd(asmjit::x86::xmm0, kScratch64);
@@ -2563,10 +2922,13 @@ namespace base::asjit {
       if (promoted == nullptr) {
         a_.cvttsd2si(kScratch64, Var64(ins.var0()));
         a_.mov(Var64(ins.var0()), kScratch64);
+      } else if (promoted->is_xmm) {
+        a_.cvttsd2si(kScratch64, promoted->vec);
+        a_.movq(promoted->vec, kScratch64);
       } else {
-        LoadFloatBits64(ins.var0(), asmjit::x86::xmm0);
+        a_.movq(asmjit::x86::xmm0, promoted->reg);
         a_.cvttsd2si(kScratch64, asmjit::x86::xmm0);
-        StoreVarBits64(ins.var0(), kScratch64);
+        a_.mov(promoted->reg, kScratch64);
       }
       return Outcome::Translated;
     }
@@ -2646,47 +3008,107 @@ namespace base::asjit {
       // var0. The bytecode table knows this and so does the interpreter, so mixing them up would read
       // a plausible value out of the wrong slot.
     case AngelScript::asBC_iTOi64: {
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
-        a_.movsxd(kScratch64, Var32(ins.var1()));
-        a_.mov(Var64(ins.var0()), kScratch64);
-      } else {
-        LoadVarBits32(ins.var1(), kScratch64);
-        a_.movsxd(kScratch64, kScratch32);
-        StoreVarBits64(ins.var0(), kScratch64);
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      if (dst != nullptr && !dst->is_xmm) {
+        if (src != nullptr && !src->is_xmm)
+          a_.movsxd(dst->reg, src->reg.r32());
+        else if (src != nullptr) {
+          a_.movd(kScratch32, src->vec);
+          a_.movsxd(dst->reg, kScratch32);
+        } else {
+          a_.movsxd(dst->reg, asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+        }
+        return Outcome::Translated;
       }
+      if (src != nullptr && !src->is_xmm)
+        a_.movsxd(kScratch64, src->reg.r32());
+      else if (src != nullptr) {
+        a_.movd(kScratch32, src->vec);
+        a_.movsxd(kScratch64, kScratch32);
+      } else {
+        a_.movsxd(kScratch64, asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+      }
+      if (dst != nullptr)
+        a_.movq(dst->vec, kScratch64);
+      else
+        a_.mov(Var64(ins.var0()), kScratch64);
       return Outcome::Translated;
     }
 
     case AngelScript::asBC_uTOi64: {
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
-        a_.mov(kScratch32, Var32(ins.var1()));
-        a_.mov(Var64(ins.var0()), kScratch64);
-      } else {
-        LoadVarBits32(ins.var1(), kScratch64);
-        StoreVarBits64(ins.var0(), kScratch64);
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      if (dst != nullptr && !dst->is_xmm) {
+        if (src != nullptr && !src->is_xmm)
+          a_.mov(dst->reg.r32(), src->reg.r32());
+        else if (src != nullptr)
+          a_.movd(dst->reg.r32(), src->vec);
+        else
+          a_.mov(dst->reg.r32(), asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+        return Outcome::Translated;
       }
+      if (src != nullptr && !src->is_xmm)
+        a_.mov(kScratch32, src->reg.r32());
+      else if (src != nullptr)
+        a_.movd(kScratch32, src->vec);
+      else
+        a_.mov(kScratch32, asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+      if (dst != nullptr)
+        a_.movq(dst->vec, kScratch64);
+      else
+        a_.mov(Var64(ins.var0()), kScratch64);
       return Outcome::Translated;
     }
 
     case AngelScript::asBC_i64TOi: {
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
-        a_.mov(kScratch64, Var64(ins.var1()));
-        a_.mov(Var32(ins.var0()), kScratch32);
-      } else {
-        LoadVarBits64(ins.var1(), kScratch64);
-        StoreVarBits32(ins.var0(), kScratch64);
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      if (dst != nullptr && !dst->is_xmm) {
+        if (src != nullptr && !src->is_xmm)
+          a_.mov(dst->reg.r32(), src->reg.r32());
+        else if (src != nullptr)
+          a_.movd(dst->reg.r32(), src->vec);
+        else
+          a_.mov(dst->reg.r32(), asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+        return Outcome::Translated;
       }
+      if (src != nullptr && !src->is_xmm)
+        a_.mov(kScratch32, src->reg.r32());
+      else if (src != nullptr)
+        a_.movd(kScratch32, src->vec);
+      else
+        a_.mov(kScratch32, asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+      if (dst != nullptr)
+        a_.movd(dst->vec, kScratch32);
+      else
+        a_.mov(Var32(ins.var0()), kScratch32);
       return Outcome::Translated;
     }
 
     case AngelScript::asBC_i64TOf: {
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
-        a_.cvtsi2ss(asmjit::x86::xmm0, Var64(ins.var1()));
-        a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      const auto convert_into = [&](const asmjit::x86::Vec& target) {
+        a_.pxor(target, target);
+        if (src != nullptr && !src->is_xmm) {
+          a_.emit(asmjit::x86::Inst::kIdCvtsi2ss, target, src->reg);
+        } else if (src != nullptr) {
+          a_.movq(asmjit::x86::xmm0, src->vec);
+          a_.emit(asmjit::x86::Inst::kIdCvtsi2ss, target, asmjit::x86::xmm0);
+        } else {
+          a_.emit(asmjit::x86::Inst::kIdCvtsi2ss, target,
+                  asmjit::x86::qword_ptr(abi_.fp, VarDisp(ins.var1())));
+        }
+      };
+      if (dst != nullptr && dst->is_xmm) {
+        convert_into(dst->vec);
       } else {
-        LoadVarBits64(ins.var1(), kScratch64);
-        a_.cvtsi2ss(asmjit::x86::xmm0, kScratch64);
-        StoreFloatBits32(ins.var0(), asmjit::x86::xmm0);
+        convert_into(asmjit::x86::xmm0);
+        if (dst != nullptr)
+          a_.movd(dst->reg.r32(), asmjit::x86::xmm0);
+        else
+          a_.movss(Var32(ins.var0()), asmjit::x86::xmm0);
       }
       return Outcome::Translated;
     }
@@ -2702,14 +3124,33 @@ namespace base::asjit {
     case AngelScript::asBC_fTOu64: {
       // The interpreter truncates to a signed 64-bit and reinterprets the bits as unsigned, so both
       // forms use the signed conversion.
-      if (!IsPromoted(ins.var0()) && !IsPromoted(ins.var1())) {
-        a_.cvttss2si(kScratch64, Var32(ins.var1()));
-        a_.mov(Var64(ins.var0()), kScratch64);
-      } else {
-        LoadFloatBits32(ins.var1(), asmjit::x86::xmm0);
-        a_.cvttss2si(kScratch64, asmjit::x86::xmm0);
-        StoreVarBits64(ins.var0(), kScratch64);
+      const auto* dst = Promoted(ins.var0());
+      const auto* src = Promoted(ins.var1());
+      if (dst != nullptr && !dst->is_xmm) {
+        if (src != nullptr && src->is_xmm)
+          a_.emit(asmjit::x86::Inst::kIdCvttss2si, dst->reg, src->vec);
+        else if (src != nullptr) {
+          a_.movd(asmjit::x86::xmm0, src->reg.r32());
+          a_.emit(asmjit::x86::Inst::kIdCvttss2si, dst->reg, asmjit::x86::xmm0);
+        } else {
+          a_.emit(asmjit::x86::Inst::kIdCvttss2si, dst->reg,
+                  asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+        }
+        return Outcome::Translated;
       }
+      if (src != nullptr && src->is_xmm) {
+        a_.emit(asmjit::x86::Inst::kIdCvttss2si, kScratch64, src->vec);
+      } else if (src != nullptr) {
+        a_.movd(asmjit::x86::xmm0, src->reg.r32());
+        a_.emit(asmjit::x86::Inst::kIdCvttss2si, kScratch64, asmjit::x86::xmm0);
+      } else {
+        a_.emit(asmjit::x86::Inst::kIdCvttss2si, kScratch64,
+                asmjit::x86::dword_ptr(abi_.fp, VarDisp(ins.var1())));
+      }
+      if (dst != nullptr)
+        a_.movq(dst->vec, kScratch64);
+      else
+        a_.mov(Var64(ins.var0()), kScratch64);
       return Outcome::Translated;
     }
 

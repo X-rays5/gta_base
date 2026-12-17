@@ -71,6 +71,9 @@ namespace base::asjit {
       // Global addresses kept in native registers for the function's lifetime.
       const ConstantAddress* addresses = nullptr;
       std::size_t address_count = 0;
+
+      // Host CPU supports VEX-encoded AVX scalar instructions; three-operand forms remove copies.
+      bool avx = false;
     };
 
     Emitter(asmjit::x86::Assembler& assembler, const Abi& abi) noexcept : a_(assembler), abi_(abi) {}
@@ -199,6 +202,14 @@ namespace base::asjit {
     void FoldConstantModulus32(std::int32_t dst, std::int32_t lhs, std::uint32_t bits);
     void FoldConstantModulus64(std::int32_t dst, std::int32_t lhs, std::uint64_t bits);
     void FoldMultiplyImmediate64(std::int32_t dst, std::int32_t src, std::uint64_t imm);
+    void FoldAddSubImmediate64(std::int32_t dst, std::int32_t src, std::int64_t imm, bool add);
+    void FoldAddSubImmediate32(std::int32_t dst, std::int32_t src, std::int32_t imm, bool add);
+    void FoldCopyVar32(std::int32_t dst, std::int32_t src);
+    void FoldCopyVar64(std::int32_t dst, std::int32_t src);
+    void EmitMemoryThroughRegister(AngelScript::asEBCInstr memory_opcode, std::int32_t var,
+                                   const asmjit::x86::Gp& base) {
+      EmitMemoryThroughBase(memory_opcode, var, base, 0);
+    }
 
   private:
     bool this_checked_ = false;

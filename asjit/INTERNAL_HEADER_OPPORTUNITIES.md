@@ -6,9 +6,11 @@ opportunities identified before that change; status notes record what has since 
 
 Implemented so far: direct Win64 system-call marshalling for `CALLSYS`/`Thiscall1` (section 2),
 inline script call frames and native-to-native calls for `CALL` and virtual `CALLINTF` (section 1),
-inline `RET` frame pop, inline `SUSPEND`/line-callback handling, context-flag post-call checks
-(section 5), and inline script-object refcounting fast paths (section 3). The remaining bullets are
-still open.
+inline `RET` frame pop, inline `SUSPEND`/line-callback handling with strict and fast block variants,
+context-flag post-call checks (section 5), length-changing inlining and 4x loop unrolling with
+bytecode reference rebalancing (section 4), CFG liveness/copy coalescing/dead-store elimination,
+and inline script-object addref/release fast paths including simple last-reference destruction
+(section 3). The remaining bullets are still open.
 
 ## 1. Inline script call frames and a native-to-native calling convention
 
@@ -23,7 +25,8 @@ Using `as_context.h`, `as_scriptfunction.h`, and `as_scriptfunction.cpp` interna
   `DoesReturnOnStack()` and `GetSpaceNeededForArguments()` to lay out callee frames directly and
   share register state with callers. This enables a custom compiled-to-compiled ABI, leaf-call fast
   paths, tail calls, and inlining of small functions (e.g. `Leaf`, `Classify`, getters).
-  *Frame setup fast path implemented; tail calls and inlining are still open.*
+  *Frame setup fast path implemented; scalar and reference-parameter script functions are inlined,
+  while tail calls and a custom compiled-to-compiled register ABI remain open.*
 - Read `m_regs`, `m_currentFunction`, `m_callStack.GetLength()` and saved frame pointers directly
   so `asBC_RET` can be translated by default with an inline outermost/pushed-state test, replacing
   the expensive `GetCallStateRegisters` predicate and allowing flush-free native returns.
@@ -61,8 +64,9 @@ Using `as_scriptobject.h`, `as_objecttype.h`, and `as_callfunc.h`:
   `asSTypeBehaviour` to inline `ALLOC`, `FREE`, `COPY`, value-type copy construction and destructor
   calls, and to emit direct `ScriptObject_Construct` sequences.
   *Implemented: script-object addref/release fast path is inlined in `REFCPY`/`FREE` and used by the
-  runtime helpers; last-reference destruction, weakref flags, constructors/destructors and
-  `COPY` still take the engine path.*
+  runtime helpers, and the last reference of a simple script class (no destructor, object/funcdef
+  properties, GC or weakref/user-data extra) is destroyed inline; constructor frame setup has a
+  helper fast path. Classes with destructors, GC, weakrefs and `COPY` still take the engine path.*
 - Use known property offsets from `asCObjectType` / script data to fold `LoadRObjR`/`LoadVObjR`
   and `RDR*`/`WRTV*` more aggressively, including reducing repeated null guards across basic blocks
   and choosing register promotion for handle variables with proven lifetime.
@@ -76,9 +80,10 @@ Using `as_bytecode.h` and `as_scriptfunction.h` (`asCByteCode`, `asCScriptFuncti
   internal bytecode structures, asjit can delete/insert/replace instructions and rebuild labels,
   line cues, and exception tables.
   *Implemented: a length-changing bytecode rewriter rebuilds branch displacements, line/obj-info
-  positions, variable slots and stack requirements, used for scalar function inlining and 4x counted
-  loop unrolling. Full CFG passes (global constant/copy propagation, DCE, CSE, LICM, tail calls,
-  profile layout) remain open.*
+  positions, variable slots and stack requirements, used for scalar/reference function inlining and
+  4x counted loop unrolling, with reference-count rebalancing for duplicated/removed reference-owning
+  instructions. CFG liveness, copy coalescing, dead-store elimination and jump threading are in the
+  optimizer; full global constant propagation, CSE, LICM, tail calls and profile layout remain open.*
 - This enables real CFG optimization: global constant propagation, copy propagation, dead-code
   elimination, common-subexpression elimination, loop-invariant code motion, strength reduction
   across blocks, instruction fusion, hot/cold block layout, and branch inversion based on profile
@@ -94,8 +99,8 @@ Using `as_context.h`, `as_scriptengine.h`, and `as_scriptfunction.h`:
 - Access `m_status`, `m_doSuspend`, `m_lineCallback`, `m_needToCleanupArgs`, try/catch tables and
   `SetInternalException` to translate faults, div-by-zero, null dereferences, script exceptions and
   suspension checks inline instead of routing every fault through a hand-back stub and re-entering
-  the interpreter. This targets `try_catch_throwing` (currently below interpreter parity) and
-  fault-heavy code.
+  the interpreter. This targets `try_catch_throwing` (now above interpreter parity) and fault-heavy
+  code.
 - Translate `SUSPEND`/line cues with direct context-state tests and inline try/catch stack unwinding.
   *Implemented: post-call suspend/exception checks read context flags directly, `SUSPEND` runs the
   line callback inline and sets `m_status` on suspension, and script-call frame setup runs the

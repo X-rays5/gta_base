@@ -55,6 +55,8 @@ namespace base::asjit {
       std::uint32_t offset = 0;
       bool loop_header = false;
       asmjit::Label label;
+      asmjit::Label label_fast;
+      asmjit::Label dispatch;
 
       // Every asBC_JitEntry whose successor is this block. The common case is one, kept inline to
       // avoid a heap allocation per block during module build.
@@ -634,6 +636,62 @@ namespace base::asjit {
       }
     }
 
+    [[nodiscard]] bool IsBoolTestOpcode(AngelScript::asEBCInstr opcode) noexcept {
+      switch (opcode) {
+      case AngelScript::asBC_TZ:
+      case AngelScript::asBC_TNZ:
+      case AngelScript::asBC_TS:
+      case AngelScript::asBC_TNS:
+      case AngelScript::asBC_TP:
+      case AngelScript::asBC_TNP:
+        return true;
+      default:
+        return false;
+      }
+    }
+
+    // Compare and turn the -1/0/1 result into the boolean a following TZ/TNZ/TS/TNS/TP/TNP would
+    // produce, without materialising the intermediate value.
+    void EmitDirectCompareBool(asmjit::x86::Assembler& a, const Emitter::Abi& abi,
+                               const Instruction& ins, AngelScript::asEBCInstr test,
+                               const asmjit::x86::Gp& dst32) noexcept {
+      EmitDirectCompare(a, abi, ins);
+      const bool is_unsigned = IsUnsignedCompare(ins.opcode());
+      switch (test) {
+      case AngelScript::asBC_TZ:
+        a.sete(asmjit::x86::al);
+        break;
+      case AngelScript::asBC_TNZ:
+        a.setne(asmjit::x86::al);
+        break;
+      case AngelScript::asBC_TS:
+        if (is_unsigned)
+          a.setb(asmjit::x86::al);
+        else
+          a.setl(asmjit::x86::al);
+        break;
+      case AngelScript::asBC_TNS:
+        if (is_unsigned)
+          a.setae(asmjit::x86::al);
+        else
+          a.setge(asmjit::x86::al);
+        break;
+      case AngelScript::asBC_TP:
+        if (is_unsigned)
+          a.seta(asmjit::x86::al);
+        else
+          a.setg(asmjit::x86::al);
+        break;
+      default:
+        if (is_unsigned)
+          a.setbe(asmjit::x86::al);
+        else
+          a.setle(asmjit::x86::al);
+        break;
+      }
+      a.movzx(dst32, asmjit::x86::al);
+    }
+
     constexpr auto kFloatScratch = asmjit::x86::xmm0;
 
     [[nodiscard]] bool IsFloatCompare(AngelScript::asEBCInstr opcode) noexcept {
@@ -789,6 +847,8 @@ namespace base::asjit {
       std::vector<VarEntry>& vars;
       std::vector<AddressEntry>& addresses;
       bool has_gc_or_call_ops = false;
+      bool disable_vars = false;
+      bool saw_var_index = false;
 
       PromotionAnalyzer(std::vector<VarEntry>& storage, std::vector<AddressEntry>& address_storage)
           : vars(storage), addresses(address_storage) {}
@@ -839,7 +899,8 @@ namespace base::asjit {
         info.unsafe = true;
       }
 
-      [[nodiscard]] bool Consume(const Instruction& ins) {
+      [[nodiscard]] bool Consume(const Instruction& ins,
+                                 AngelScript::asEBCInstr fused_ldv_op = AngelScript::asBC_MAXBYTECODE) {
         const auto op = ins.opcode();
         switch (op) {
         case AngelScript::asBC_PshGPtr:
@@ -892,6 +953,8 @@ namespace base::asjit {
         case AngelScript::asBC_DECf:
         case AngelScript::asBC_INCd:
         case AngelScript::asBC_DECd:
+        case AngelScript::asBC_INCi64:
+        case AngelScript::asBC_DECi64:
         case AngelScript::asBC_COPY:
         case AngelScript::asBC_RDSPtr:
         case AngelScript::asBC_CALLSYS:
@@ -905,7 +968,6 @@ namespace base::asjit {
         case AngelScript::asBC_ADDSi:
         case AngelScript::asBC_LDG:
         case AngelScript::asBC_PGA:
-        case AngelScript::asBC_VAR:
         case AngelScript::asBC_SetG4:
         case AngelScript::asBC_ChkRefS:
         case AngelScript::asBC_CALLINTF:
@@ -1086,8 +1148,13 @@ namespace base::asjit {
           break;
 
         case AngelScript::asBC_NOT:
-        case AngelScript::asBC_PSF:
         case AngelScript::asBC_JMPP:
+        case AngelScript::asBC_SetV1:
+        case AngelScript::asBC_SetV2:
+          Note(ins.var0(), 4, VarKind::Int);
+          break;
+
+        case AngelScript::asBC_PSF:
         case AngelScript::asBC_FREE:
         case AngelScript::asBC_LOADOBJ:
         case AngelScript::asBC_STOREOBJ:
@@ -1100,10 +1167,20 @@ namespace base::asjit {
         case AngelScript::asBC_SetListSize:
         case AngelScript::asBC_PshListElmnt:
         case AngelScript::asBC_SetListType:
-        case AngelScript::asBC_LDV:
-        case AngelScript::asBC_SetV1:
-        case AngelScript::asBC_SetV2:
           Unsafe(ins.var0());
+          break;
+
+        case AngelScript::asBC_LDV:
+          if (fused_ldv_op == AngelScript::asBC_INCi || fused_ldv_op == AngelScript::asBC_DECi)
+            Note(ins.var0(), 4, VarKind::Int);
+          else if (fused_ldv_op == AngelScript::asBC_INCi64 || fused_ldv_op == AngelScript::asBC_DECi64)
+            Note(ins.var0(), 8, VarKind::Int);
+          else if (fused_ldv_op == AngelScript::asBC_INCf || fused_ldv_op == AngelScript::asBC_DECf)
+            Note(ins.var0(), 4, VarKind::Float);
+          else if (fused_ldv_op == AngelScript::asBC_INCd || fused_ldv_op == AngelScript::asBC_DECd)
+            Note(ins.var0(), 8, VarKind::Double);
+          else
+            Unsafe(ins.var0());
           break;
 
         case AngelScript::asBC_iTOf:
@@ -1151,27 +1228,62 @@ namespace base::asjit {
           break;
 
         case AngelScript::asBC_POWf:
-        case AngelScript::asBC_POWd:
-        case AngelScript::asBC_POWdi:
-        case AngelScript::asBC_POWi:
-        case AngelScript::asBC_POWu:
-        case AngelScript::asBC_POWi64:
-        case AngelScript::asBC_POWu64:
-          Unsafe(ins.var0());
-          Unsafe(ins.var1());
-          Unsafe(ins.var2());
+          Note(ins.var0(), 4, VarKind::Float);
+          Note(ins.var1(), 4, VarKind::Float);
+          Note(ins.var2(), 4, VarKind::Float);
           break;
 
-        // Indirect frame access: no variable can be promoted safely alongside these.
+        case AngelScript::asBC_POWd:
+          Note(ins.var0(), 8, VarKind::Double);
+          Note(ins.var1(), 8, VarKind::Double);
+          Note(ins.var2(), 8, VarKind::Double);
+          break;
+
+        case AngelScript::asBC_POWdi:
+          Note(ins.var0(), 8, VarKind::Double);
+          Note(ins.var1(), 8, VarKind::Double);
+          Note(ins.var2(), 4, VarKind::Int);
+          break;
+
+        case AngelScript::asBC_POWi:
+        case AngelScript::asBC_POWu:
+          Note(ins.var0(), 4, VarKind::Int);
+          Note(ins.var1(), 4, VarKind::Int);
+          Note(ins.var2(), 4, VarKind::Int);
+          break;
+
+        case AngelScript::asBC_POWi64:
+        case AngelScript::asBC_POWu64:
+          Note(ins.var0(), 8, VarKind::Int);
+          Note(ins.var1(), 8, VarKind::Int);
+          Note(ins.var2(), 8, VarKind::Int);
+          break;
+
+        // A compiler-pushed variable index names a frame slot that later reference-taking
+        // instructions can touch indirectly.
+        case AngelScript::asBC_VAR:
+          saw_var_index = true;
+          Unsafe(ins.var0());
+          break;
+
+        // Indirect frame access: the compiler pushes the slot index with VAR, which is marked
+        // unsafe; a function with no VAR cannot reach any frame slot this way, so keep the rest of
+        // its locals eligible rather than disabling promotion for the whole function.
         case AngelScript::asBC_GETOBJ:
         case AngelScript::asBC_GETOBJREF:
         case AngelScript::asBC_GETREF:
+          if (!saw_var_index)
+            disable_vars = true;
+          break;
+
         case AngelScript::asBC_STR:
         case AngelScript::asBC_CALLBND:
-          return false;
+          disable_vars = true;
+          break;
 
         default:
-          return false;
+          disable_vars = true;
+          break;
         }
 
         switch (op) {
@@ -1225,9 +1337,13 @@ namespace base::asjit {
         candidates.clear();
         candidates.reserve(16);
         for (const auto& [var, info] : vars) {
-          if (info.unsafe || (info.width != 4 && info.width != 8) || info.accesses < 2)
+          if (disable_vars)
+            break;
+          if (info.unsafe || (info.width != 4 && info.width != 8) || info.accesses == 0)
             continue;
           VarKind kind = info.kind;
+          if (info.accesses == 1 && (info.width == 8 || kind == VarKind::Unknown))
+            continue;
           if (kind == VarKind::Float && info.width != 4)
             continue;
           if (kind == VarKind::Double && info.width != 8)
@@ -1402,6 +1518,12 @@ namespace base::asjit {
         static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptEngine, scriptFunctions));
     inline constexpr std::int32_t kOffScriptData =
         static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction, scriptData));
+    inline constexpr std::int32_t kOffScriptFuncType =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction, funcType));
+    inline constexpr std::int32_t kOffScriptFunctionExternalRef =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction, externalRefCount));
+    inline constexpr std::int32_t kOffScriptFunctionGcFlag =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction, gcFlag));
     inline constexpr std::int32_t kOffSFDByteCode =
         static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction::ScriptFunctionData, byteCode));
     inline constexpr std::int32_t kOffSFDVariableSpace =
@@ -1548,8 +1670,15 @@ namespace base::asjit {
     if (func == nullptr)
       return result;
 
+    std::vector<AngelScript::asDWORD> original_code;
+    if (auto* script_func = static_cast<AngelScript::asCScriptFunction*>(func);
+        script_func->scriptData != nullptr && script_func->scriptData->byteCode.GetLength() > 0) {
+      const auto& byte_code = script_func->scriptData->byteCode;
+      original_code.assign(byte_code.AddressOf(), byte_code.AddressOf() + byte_code.GetLength());
+    }
     TransformByteCode(func);
     OptimizeByteCode(func);
+    SynchronizeByteCodeReferences(func, original_code.data(), static_cast<AngelScript::asUINT>(original_code.size()));
 
     AngelScript::asUINT length_dwords = 0;
     const auto* byte_code = func->GetByteCode(&length_dwords);
@@ -1598,8 +1727,6 @@ namespace base::asjit {
     promotion_addresses.reserve(8);
     PromotionAnalyzer promotion_analyzer(promotion_vars, promotion_addresses);
     bool promotion_ok = true;
-    bool has_conditional_branch = false;
-    bool has_load_this = false;
 
     const auto find_block = [&blocks](std::int64_t offset) -> Block* {
       if (offset < 0)
@@ -1609,6 +1736,28 @@ namespace base::asjit {
                                        [](const Block& block, std::uint32_t value) { return block.offset < value; });
       return it != blocks.end() && it->offset == key ? &*it : nullptr;
     };
+
+    thread_local LivenessResult liveness_storage;
+    liveness_storage.ok = false;
+    AnalyzeValueRegisterLiveness(blob, length, liveness_storage);
+    const auto& value_register_liveness = liveness_storage;
+
+    thread_local std::vector<std::uint8_t> branch_target_mark_storage;
+    branch_target_mark_storage.assign(length, 0);
+    auto& branch_target_mark = branch_target_mark_storage;
+    for (std::uint32_t walk_pc = 0; walk_pc < length;) {
+      const Instruction walk_ins(blob + walk_pc);
+      const auto walk_size = static_cast<std::uint32_t>(walk_ins.size());
+      if (walk_size == 0 || walk_pc + walk_size > length)
+        break;
+      if (IsBranch(walk_ins.opcode())) {
+        const auto target = static_cast<std::int64_t>(walk_pc) + static_cast<std::int64_t>(walk_size) +
+                            walk_ins.displacement();
+        if (target >= 0 && target < static_cast<std::int64_t>(length))
+          branch_target_mark[static_cast<std::size_t>(target)] = 1;
+      }
+      walk_pc += walk_size;
+    }
 
     const auto declare_block = [&blocks, length](std::int64_t offset, std::uint32_t jit_entry,
                                                 bool loop_header = false) {
@@ -1647,12 +1796,42 @@ namespace base::asjit {
         break;
       }
 
-      if (promotion_ok)
-        promotion_ok = promotion_analyzer.Consume(ins);
-      if (ins.opcode() == AngelScript::asBC_LoadThisR)
-        has_load_this = true;
-
       const auto next = static_cast<std::int64_t>(pc) + static_cast<std::int64_t>(size);
+      AngelScript::asEBCInstr fused_ldv = AngelScript::asBC_MAXBYTECODE;
+      if (ins.opcode() == AngelScript::asBC_LDV && next < length) {
+        const Instruction follower(blob + next);
+        const auto follower_size = follower.size();
+        const auto op = follower.opcode();
+        if (follower_size != 0 && next + follower_size <= length) {
+          const auto after_follower = next + follower_size;
+          if ((op == AngelScript::asBC_INCi || op == AngelScript::asBC_DECi ||
+               op == AngelScript::asBC_INCi64 || op == AngelScript::asBC_DECi64 ||
+               op == AngelScript::asBC_INCf || op == AngelScript::asBC_DECf ||
+               op == AngelScript::asBC_INCd || op == AngelScript::asBC_DECd) &&
+              !ValueRegisterLiveAt(value_register_liveness, after_follower, length) &&
+              !branch_target_mark[static_cast<std::size_t>(next)]) {
+            fused_ldv = op;
+          } else if ((op == AngelScript::asBC_RDR4 || op == AngelScript::asBC_INCi ||
+                      op == AngelScript::asBC_DECi) &&
+                     after_follower < length &&
+                     !branch_target_mark[static_cast<std::size_t>(next)]) {
+            const Instruction second(blob + after_follower);
+            const auto second_size = second.size();
+            if (second_size != 0 && after_follower + second_size <= length &&
+                !branch_target_mark[static_cast<std::size_t>(after_follower)] &&
+                !ValueRegisterLiveAt(value_register_liveness, after_follower + second_size, length)) {
+              const bool post = op == AngelScript::asBC_RDR4 &&
+                                (second.opcode() == AngelScript::asBC_INCi || second.opcode() == AngelScript::asBC_DECi);
+              const bool pre = (op == AngelScript::asBC_INCi || op == AngelScript::asBC_DECi) &&
+                               second.opcode() == AngelScript::asBC_RDR4;
+              if (post || pre)
+                fused_ldv = pre ? op : second.opcode();
+            }
+          }
+        }
+      }
+      if (promotion_ok)
+        promotion_ok = promotion_analyzer.Consume(ins, fused_ldv);
 
       ++result.instructions_total;
       ++result.opcodes_walked[static_cast<std::uint8_t>(ins.opcode())];
@@ -1662,8 +1841,6 @@ namespace base::asjit {
         // whatever the JIT wrote back, so the entry instruction itself is never executed natively.
         declare_block(next, pc);
       } else if (ins.opcode() == AngelScript::asBC_JMP || IsConditionalBranch(ins.opcode())) {
-        if (ins.opcode() != AngelScript::asBC_JMP)
-          has_conditional_branch = true;
         // The displacement is relative to the end of the instruction, which is the same rule the
         // interpreter applies when it adds the instruction's own size back on.
         const auto branch_target = next + ins.displacement();
@@ -1677,12 +1854,6 @@ namespace base::asjit {
 
     if (blocks.empty())
       return result;
-
-    thread_local LivenessResult liveness_storage;
-    liveness_storage.ok = false;
-    if (has_conditional_branch || has_load_this)
-      AnalyzeValueRegisterLiveness(blob, length, liveness_storage);
-    const auto& value_register_liveness = liveness_storage;
 
     // ------------------------------------------------------------------------
     // Pass two - emit
@@ -1700,8 +1871,11 @@ namespace base::asjit {
     // InvalidLabel for the whole function rather than for the jump that named one, which says nothing
     // about where the mistake is. So they are all created here, in one place, rather than at
     // whichever point a block first happens to be bound or jumped to.
-    for (auto& block : blocks)
+    for (auto& block : blocks) {
       block.label = a.new_label();
+      block.label_fast = a.new_label();
+      block.dispatch = a.new_label();
+    }
 
     if (promotion_ok)
       promotion_analyzer.Finish();
@@ -1714,6 +1888,7 @@ namespace base::asjit {
     abi.addresses = promotion.addresses.data();
     abi.address_count = promotion.address_count;
     abi.constants = &constant_pool;
+    abi.avx = runtime.cpu_features().x86().has_avx();
     Emitter emitter(a, abi);
 
     std::array<asmjit::x86::Gp, 16> saved_registers{};
@@ -1767,6 +1942,8 @@ namespace base::asjit {
     // eight, so three pushes and five both land it on a boundary and the `fmod` call the float
     // remainder translation makes is entered the way its own ABI requires. A fourth unconditional
     // push would break that, and the failure would be in the callee's vector code rather than here.
+    const asmjit::Label prologue_label = a.new_label();
+    a.bind(prologue_label);
     a.push(asmjit::x86::rbx);
     a.push(asmjit::x86::r12);
     a.push(asmjit::x86::r13);
@@ -1809,6 +1986,10 @@ namespace base::asjit {
     }
     a.jmp(kArgJitEntry);
 
+    // Two native copies of every block are emitted: strict (0) services SUSPEND points individually,
+    // fast (1) is selected at JitEntry while doProcessSuspend is clear and remembers only loop headers.
+    int current_variant = 0;
+
     const auto flush_promoted = [&]() {
       for (std::size_t i = 0; i < promotion.count; ++i) {
         const auto& promoted = promotion.vars[i];
@@ -1826,9 +2007,36 @@ namespace base::asjit {
       }
     };
 
+    const auto load_var64 = [&](std::int32_t var, const asmjit::x86::Gp& dst) {
+      for (std::size_t i = 0; i < abi.promoted_count; ++i) {
+        if (abi.promoted[i].var == var) {
+          if (abi.promoted[i].is_xmm)
+            a.movq(dst, abi.promoted[i].vec);
+          else
+            a.mov(dst, abi.promoted[i].reg);
+          return;
+        }
+      }
+      a.mov(dst, asmjit::x86::qword_ptr(abi.fp, -var * static_cast<std::int32_t>(kDwordSize)));
+    };
+    const auto store_var64 = [&](std::int32_t var, const asmjit::x86::Gp& src) {
+      for (std::size_t i = 0; i < abi.promoted_count; ++i) {
+        if (abi.promoted[i].var == var) {
+          if (abi.promoted[i].is_xmm)
+            a.movq(abi.promoted[i].vec, src);
+          else
+            a.mov(abi.promoted[i].reg, src);
+          return;
+        }
+      }
+      a.mov(asmjit::x86::qword_ptr(abi.fp, -var * static_cast<std::int32_t>(kDwordSize)), src);
+    };
+
     // Every instruction that ends up inside a block of native code goes through here, so that the
     // total and the per-opcode histogram cannot disagree about what was translated.
-    const auto count_translated = [&result](AngelScript::asEBCInstr opcode) {
+    const auto count_translated = [&result, &current_variant](AngelScript::asEBCInstr opcode) {
+      if (current_variant != 0)
+        return;
       ++result.instructions_translated;
       ++result.opcodes_translated[static_cast<std::uint8_t>(opcode)];
     };
@@ -1879,6 +2087,12 @@ namespace base::asjit {
     // predictor handles well and the front end still pays for on every pass through the loop.
     std::uint32_t fall_through = kNoFallThrough;
 
+    // Two native copies of every block are emitted: both share the prologue and exits; per-block
+    // dispatchers pick which copy an entry lands in.
+    const auto block_label = [&](const Block& block) -> const asmjit::Label& {
+      return current_variant == 0 ? block.label : block.label_fast;
+    };
+
     // Leaves the block for `target_dwords`, natively if a block was declared there and through the
     // interpreter if not. The lookup being by bytecode offset rather than by label is what keeps the
     // two representations from having to be kept in step.
@@ -1898,7 +2112,7 @@ namespace base::asjit {
       if (ends_block && static_cast<std::uint32_t>(target_dwords) == fall_through)
         return;
 
-      a.jmp(target->label);
+      a.jmp(block_label(*target));
     };
 
     // The shared shape of a conditional transfer: branch to the target block if it has one, or to a
@@ -1908,7 +2122,7 @@ namespace base::asjit {
       const auto* target_block = find_block(target_dwords);
 
       if (target_block != nullptr) {
-        emit_condition(target_block->label);
+        emit_condition(block_label(*target_block));
         emit_transfer(not_taken, true);
       } else {
         asmjit::Label taken = a.new_label();
@@ -2047,6 +2261,18 @@ namespace base::asjit {
     call_fast_storage.clear();
     auto& call_fast_stubs = call_fast_storage;
 
+    struct CallPtrFastStub {
+      asmjit::Label slow;
+      asmjit::Label resume;
+      asmjit::Label handback;
+      asmjit::Label fast_handback;
+      std::uint32_t pc;
+      std::int32_t frame_offset;
+    };
+    thread_local std::vector<CallPtrFastStub> call_ptr_fast_storage;
+    call_ptr_fast_storage.clear();
+    auto& call_ptr_fast_stubs = call_ptr_fast_storage;
+
     const auto bail_if_engine_changed = [&](std::int64_t resume_dwords) {
       asmjit::Label slow = a.new_label();
       asmjit::Label resume = a.new_label();
@@ -2064,6 +2290,9 @@ namespace base::asjit {
     thread_local std::vector<std::pair<asmjit::Label, std::uint32_t>> fault_storage;
     fault_storage.clear();
     auto& fault_stubs = fault_storage;
+    thread_local std::vector<std::pair<asmjit::Label, std::uint32_t>> fast_bail_storage;
+    fast_bail_storage.clear();
+    auto& fast_bail_stubs = fast_bail_storage;
 
     // Native-to-native script call fast path, shared by direct calls and virtual method calls. The
     // fast path pushes the VM call state and prepares the callee frame inline, then calls the callee's
@@ -2080,6 +2309,131 @@ namespace base::asjit {
       call_handback_stubs.push_back(handback);
 
       const auto next_address = blob_address + static_cast<std::uintptr_t>(next) * sizeof(ByteCode);
+
+      if (!interface_call && descr == func) {
+        const Block* entry_block = nullptr;
+        for (const auto& candidate : blocks) {
+          if (candidate.first_jit_entry == 0) {
+            entry_block = &candidate;
+            break;
+          }
+          for (const auto extra : candidate.extra_jit_entries) {
+            if (extra == 0) {
+              entry_block = &candidate;
+              break;
+            }
+          }
+          if (entry_block != nullptr)
+            break;
+        }
+        if (entry_block != nullptr && descr->scriptData != nullptr) {
+          const auto& sdata = *descr->scriptData;
+          bool clear_heap_variables = false;
+          for (AngelScript::asUINT vi = 0; vi < sdata.variables.GetLength(); ++vi) {
+            const auto* variable = sdata.variables[vi];
+            if (variable != nullptr && variable->onHeap &&
+                (variable->type.IsObject() || variable->type.IsFuncdef())) {
+              clear_heap_variables = true;
+              break;
+            }
+          }
+          const std::int32_t stack_needed = static_cast<std::int32_t>(sdata.stackNeeded);
+          const std::int32_t variable_space = static_cast<std::int32_t>(sdata.variableSpace);
+
+          a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+          a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+          a.cmp(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackMaxLength));
+          a.jae(slow);
+          a.cmp(asmjit::x86::eax, static_cast<std::int32_t>(64 * AngelScript::CALLSTACK_FRAME_SIZE));
+          a.jae(slow);
+          a.mov(asmjit::x86::ecx, asmjit::Imm(stack_needed + static_cast<std::int32_t>(AngelScript::RESERVE_STACK)));
+          a.shl(asmjit::x86::rcx, 2);
+          a.mov(asmjit::x86::rdx, reg::kStackPointer);
+          a.sub(asmjit::x86::rdx, asmjit::x86::rcx);
+          a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackBlocks + kOffCallStackLength), 0);
+          a.je(slow);
+          a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackIndex));
+          a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffStackBlocks + kOffCallStackArray));
+          a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rax, 3));
+          a.cmp(asmjit::x86::rdx, asmjit::x86::r11);
+          a.jb(slow);
+
+          a.sub(asmjit::x86::rsp, 96);
+          a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+          a.mov(asmjit::x86::dword_ptr(asmjit::x86::rsp, 64), asmjit::x86::ecx);
+          a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackArray));
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 0), reg::kFramePointer);
+          a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCurrentFunction));
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 8), asmjit::x86::rdx);
+          a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(next_address)));
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 16), asmjit::x86::rax);
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 24), reg::kStackPointer);
+          a.mov(asmjit::x86::edx, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackIndex));
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 32), asmjit::x86::rdx);
+          a.add(asmjit::x86::ecx, static_cast<std::int32_t>(AngelScript::CALLSTACK_FRAME_SIZE));
+          a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength), asmjit::x86::ecx);
+
+          a.mov(asmjit::x86::r8,
+                asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(descr))));
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCurrentFunction), asmjit::x86::r8);
+          a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(blob_address)));
+          a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffProgramPointer)), asmjit::x86::rax);
+          a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackFramePointer)),
+                reg::kStackPointer);
+          a.mov(asmjit::x86::eax, asmjit::Imm(variable_space));
+          a.shl(asmjit::x86::rax, 2);
+          a.mov(asmjit::x86::rdx, reg::kStackPointer);
+          a.sub(asmjit::x86::rdx, asmjit::x86::rax);
+          a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)), asmjit::x86::rdx);
+
+          if (clear_heap_variables) {
+            a.mov(asmjit::x86::rcx, reg::kRegs);
+            call_native(reinterpret_cast<std::uintptr_t>(&runtime::ClearHeapVariables));
+          }
+
+          const asmjit::Label self_skip_suspend = a.new_label();
+          const asmjit::Label self_check_status = a.new_label();
+          const asmjit::Label self_after_callback = a.new_label();
+          a.cmp(asmjit::x86::byte_ptr(reg::kRegs, static_cast<std::int32_t>(kOffDoProcessSuspend)), 0);
+          a.je(self_skip_suspend);
+          a.mov(asmjit::x86::r10,
+                asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+          a.cmp(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffContextLineCallback), 0);
+          a.je(self_after_callback);
+          a.mov(asmjit::x86::rcx, asmjit::x86::r10);
+          call_native(reinterpret_cast<std::uintptr_t>(&InvokeLineCallback));
+          a.bind(self_after_callback);
+          a.mov(asmjit::x86::r10,
+                asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+          a.cmp(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffContextDoSuspend), 0);
+          a.je(self_check_status);
+          a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+                static_cast<std::int32_t>(AngelScript::asEXECUTION_SUSPENDED));
+          a.jmp(fast_handback);
+          a.bind(self_check_status);
+          a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+                static_cast<std::int32_t>(AngelScript::asEXECUTION_ACTIVE));
+          a.jne(fast_handback);
+          a.bind(self_skip_suspend);
+
+          a.mov(asmjit::x86::rcx, reg::kRegs);
+          a.lea(asmjit::x86::rdx, asmjit::x86::ptr(entry_block->dispatch));
+          a.call(prologue_label);
+
+          a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+          a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::rsp, 64));
+          a.cmp(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+          a.jne(fast_handback);
+          a.add(asmjit::x86::rsp, 96);
+          a.mov(reg::kStackPointer,
+                asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+          a.mov(reg::kValueRegister,
+                asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+          a.bind(resume);
+          call_fast_stubs.push_back({slow, resume, handback, fast_handback, function_id, false});
+          return;
+        }
+      }
 
       if (interface_call) {
         // CALLINTF on a virtual script method: object pointer at the top of the script stack, then a
@@ -2236,12 +2590,277 @@ namespace base::asjit {
       call_fast_stubs.push_back({slow, resume, handback, fast_handback, function_id, interface_call});
     };
 
+    const auto emit_fast_callptr = [&](std::int32_t frame_offset, std::int64_t pc_dwords,
+                                       std::int64_t next) {
+      asmjit::Label slow = a.new_label();
+      asmjit::Label resume = a.new_label();
+      asmjit::Label handback = a.new_label();
+      asmjit::Label fast_handback = a.new_label();
+      call_handback_stubs.push_back(handback);
+
+      const auto next_address = blob_address + static_cast<std::uintptr_t>(next) * sizeof(ByteCode);
+
+      a.mov(asmjit::x86::r8,
+            asmjit::x86::qword_ptr(reg::kFramePointer,
+                                   -frame_offset * static_cast<std::int32_t>(kDwordSize)));
+      a.test(asmjit::x86::r8, asmjit::x86::r8);
+      a.jz(slow);
+      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r8, kOffScriptFuncType),
+            static_cast<std::int32_t>(AngelScript::asFUNC_SCRIPT));
+      a.jne(slow);
+      a.mov(asmjit::x86::r9, asmjit::x86::qword_ptr(asmjit::x86::r8, kOffScriptData));
+      a.test(asmjit::x86::r9, asmjit::x86::r9);
+      a.jz(slow);
+
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+      a.cmp(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackMaxLength));
+      a.jae(slow);
+      a.cmp(asmjit::x86::eax, static_cast<std::int32_t>(64 * AngelScript::CALLSTACK_FRAME_SIZE));
+      a.jae(slow);
+      a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::r9, kOffSFDStackNeeded));
+      a.add(asmjit::x86::ecx, static_cast<std::int32_t>(AngelScript::RESERVE_STACK));
+      a.shl(asmjit::x86::rcx, 2);
+      a.mov(asmjit::x86::rdx, reg::kStackPointer);
+      a.sub(asmjit::x86::rdx, asmjit::x86::rcx);
+      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackBlocks + kOffCallStackLength), 0);
+      a.je(slow);
+      a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackIndex));
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffStackBlocks + kOffCallStackArray));
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rax, 3));
+      a.cmp(asmjit::x86::rdx, asmjit::x86::r11);
+      a.jb(slow);
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r9, kOffSFDJitFunction));
+      a.test(asmjit::x86::r11, asmjit::x86::r11);
+      a.jz(slow);
+      a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::r9, kOffSFDByteCode + kOffCallStackArray));
+      a.test(asmjit::x86::rdx, asmjit::x86::rdx);
+      a.jz(slow);
+      a.cmp(asmjit::x86::byte_ptr(asmjit::x86::rdx), static_cast<std::int32_t>(AngelScript::asBC_JitEntry));
+      a.jne(slow);
+      a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::rdx, 4));
+      a.test(asmjit::x86::rdx, asmjit::x86::rdx);
+      a.jz(slow);
+
+      publish_registers(next);
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+
+      a.sub(asmjit::x86::rsp, 96);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, 32), asmjit::x86::r11);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, 40), asmjit::x86::rdx);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, 48), asmjit::x86::r8);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, 56), asmjit::x86::r9);
+
+      a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+      a.mov(asmjit::x86::dword_ptr(asmjit::x86::rsp, 64), asmjit::x86::ecx);
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackArray));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 0), reg::kFramePointer);
+      a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCurrentFunction));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 8), asmjit::x86::rdx);
+      a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(next_address)));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 16), asmjit::x86::rax);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 24), reg::kStackPointer);
+      a.mov(asmjit::x86::edx, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackIndex));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 32), asmjit::x86::rdx);
+      a.add(asmjit::x86::ecx, static_cast<std::int32_t>(AngelScript::CALLSTACK_FRAME_SIZE));
+      a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength), asmjit::x86::ecx);
+
+      a.mov(asmjit::x86::r8, asmjit::x86::qword_ptr(asmjit::x86::rsp, 48));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCurrentFunction), asmjit::x86::r8);
+      a.mov(asmjit::x86::r9, asmjit::x86::qword_ptr(asmjit::x86::rsp, 56));
+      a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r9, kOffSFDByteCode + kOffCallStackArray));
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffProgramPointer)), asmjit::x86::rax);
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackFramePointer)),
+            reg::kStackPointer);
+      a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r9, kOffSFDVariableSpace));
+      a.shl(asmjit::x86::rax, 2);
+      a.mov(asmjit::x86::rdx, reg::kStackPointer);
+      a.sub(asmjit::x86::rdx, asmjit::x86::rax);
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)), asmjit::x86::rdx);
+
+      const asmjit::Label no_heap_vars = a.new_label();
+      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r9, kOffSFDVariables + kOffCallStackLength), 0);
+      a.je(no_heap_vars);
+      a.mov(asmjit::x86::rcx, reg::kRegs);
+      call_native(reinterpret_cast<std::uintptr_t>(&runtime::ClearHeapVariables));
+      a.bind(no_heap_vars);
+
+      const asmjit::Label skip_suspend_check = a.new_label();
+      const asmjit::Label check_suspend_status = a.new_label();
+      const asmjit::Label after_line_callback = a.new_label();
+      a.cmp(asmjit::x86::byte_ptr(reg::kRegs, static_cast<std::int32_t>(kOffDoProcessSuspend)), 0);
+      a.je(skip_suspend_check);
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.cmp(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffContextLineCallback), 0);
+      a.je(after_line_callback);
+      a.mov(asmjit::x86::rcx, asmjit::x86::r10);
+      call_native(reinterpret_cast<std::uintptr_t>(&InvokeLineCallback));
+      a.bind(after_line_callback);
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.cmp(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffContextDoSuspend), 0);
+      a.je(check_suspend_status);
+      a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+            static_cast<std::int32_t>(AngelScript::asEXECUTION_SUSPENDED));
+      a.jmp(fast_handback);
+      a.bind(check_suspend_status);
+      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+            static_cast<std::int32_t>(AngelScript::asEXECUTION_ACTIVE));
+      a.jne(fast_handback);
+      a.bind(skip_suspend_check);
+
+      a.mov(asmjit::x86::rcx, reg::kRegs);
+      a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::rsp, 40));
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::rsp, 32));
+      a.call(asmjit::x86::r11);
+
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::rsp, 64));
+      a.cmp(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+      a.jne(fast_handback);
+      a.add(asmjit::x86::rsp, 96);
+      a.bind(resume);
+      a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+      a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+      call_ptr_fast_stubs.push_back({slow, resume, handback, fast_handback,
+                                     static_cast<std::uint32_t>(pc_dwords), frame_offset});
+    };
+
+    const auto emit_handle_refcopy_update = [&](const AngelScript::asITypeInfo* object_type,
+                                                 std::int64_t pc_dwords, std::int64_t next_dwords) {
+          const auto object_flags = object_type->GetFlags();
+          const auto* owning_engine = reinterpret_cast<const AngelScript::asCScriptEngine*>(engine_address);
+          if (object_type == reinterpret_cast<const AngelScript::asITypeInfo*>(&owning_engine->functionBehaviours)) {
+            asmjit::Label slow = a.new_label();
+            asmjit::Label release_done = a.new_label();
+            asmjit::Label addref_done = a.new_label();
+            asmjit::Label done = a.new_label();
+            a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r10));
+            a.test(asmjit::x86::rax, asmjit::x86::rax);
+            a.jz(release_done);
+            a.mov(asmjit::x86::ecx,
+                  asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptFunctionExternalRef));
+            a.cmp(asmjit::x86::ecx, 1);
+            a.jbe(slow);
+            a.mov(asmjit::x86::byte_ptr(asmjit::x86::rax, kOffScriptFunctionGcFlag), 0);
+            a.lock().sub(asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptFunctionExternalRef), 1);
+            a.bind(release_done);
+            a.test(asmjit::x86::r11, asmjit::x86::r11);
+            a.jz(addref_done);
+            a.mov(asmjit::x86::byte_ptr(asmjit::x86::r11, kOffScriptFunctionGcFlag), 0);
+            a.lock().add(asmjit::x86::dword_ptr(asmjit::x86::r11, kOffScriptFunctionExternalRef), 1);
+            a.bind(addref_done);
+            a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::r11);
+            a.jmp(done);
+
+            a.bind(slow);
+            publish_registers(pc_dwords);
+            a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
+            a.mov(asmjit::x86::rdx, asmjit::x86::r10);
+            a.mov(asmjit::x86::r8, asmjit::x86::r11);
+            a.mov(asmjit::x86::r9,
+                  asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
+            call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignHandle));
+            a.mov(reg::kValueRegister,
+                  asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+            bail_if_engine_changed(next_dwords);
+            a.bind(done);
+          } else if ((object_flags & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
+            if ((object_flags & AngelScript::asOBJ_SCRIPT_OBJECT) != 0) {
+              // Inline the refcount fast path when both sides are ordinary counted objects: release
+              // needs the engine only for the last reference, addref only for a resurrected object.
+              asmjit::Label slow = a.new_label();
+              asmjit::Label check_source = a.new_label();
+              asmjit::Label fast_mutate = a.new_label();
+              asmjit::Label release_done = a.new_label();
+              asmjit::Label addref_done = a.new_label();
+              asmjit::Label done = a.new_label();
+
+              a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r10));
+              a.test(asmjit::x86::rax, asmjit::x86::rax);
+              a.jz(check_source);
+              a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptObjectRefCount));
+              a.cmp(asmjit::x86::ecx, 1);
+              a.jbe(slow);
+
+              a.bind(check_source);
+              a.test(asmjit::x86::r11, asmjit::x86::r11);
+              a.jz(fast_mutate);
+              a.test(asmjit::x86::byte_ptr(asmjit::x86::r11, kOffScriptObjectFlags),
+                     static_cast<std::int32_t>(kScriptObjectHasReachedZero));
+              a.jne(slow);
+
+              a.bind(fast_mutate);
+              a.test(asmjit::x86::rax, asmjit::x86::rax);
+              a.jz(release_done);
+              a.and_(asmjit::x86::byte_ptr(asmjit::x86::rax, kOffScriptObjectFlags),
+                     static_cast<std::int32_t>(~kScriptObjectGcFlag & 0xFF));
+              a.lock().sub(asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptObjectRefCount), 1);
+              a.bind(release_done);
+
+              a.test(asmjit::x86::r11, asmjit::x86::r11);
+              a.jz(addref_done);
+              a.and_(asmjit::x86::byte_ptr(asmjit::x86::r11, kOffScriptObjectFlags),
+                     static_cast<std::int32_t>(~kScriptObjectGcFlag & 0xFF));
+              a.lock().add(asmjit::x86::dword_ptr(asmjit::x86::r11, kOffScriptObjectRefCount), 1);
+              a.bind(addref_done);
+
+              a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::r11);
+              a.jmp(done);
+
+              a.bind(slow);
+              publish_registers(pc_dwords);
+              a.mov(asmjit::x86::rcx, asmjit::x86::r10);
+              a.mov(asmjit::x86::rdx, asmjit::x86::r11);
+              call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignScriptHandle));
+              a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+              bail_if_engine_changed(next_dwords);
+              a.bind(done);
+            } else {
+              publish_registers(pc_dwords);
+              a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
+              a.mov(asmjit::x86::rdx, asmjit::x86::r10);
+              a.mov(asmjit::x86::r8, asmjit::x86::r11);
+              a.mov(asmjit::x86::r9, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
+              call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignHandle));
+              a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+              bail_if_engine_changed(next_dwords);
+            }
+          } else {
+            // A type that neither counts references nor has a destructor owns nothing that could
+            // raise, so there is nothing for the helper to do and the whole instruction is the store.
+            // There is no call on this path, which is why nothing is published either: every exit
+            // from the block writes the same three fields anyway, and no engine code runs in between
+            // to read them. A script that only moves handles of such a type pays one instruction
+            // where the interpreter pays a flag test and a branch.
+            a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::r11);
+          }
+
+    };
+
+    for (int variant = 0; variant < 2; ++variant) {
+      current_variant = variant;
+      suspend_check_stubs.clear();
+      call_handback_stubs.clear();
+      call_interpreter_stubs.clear();
+      engine_check_stubs.clear();
+      call_fast_stubs.clear();
+      call_ptr_fast_stubs.clear();
+      fault_stubs.clear();
+      fast_bail_stubs.clear();
+
     for (std::size_t block_index = 0; block_index < blocks.size(); ++block_index) {
       auto& block = blocks[block_index];
       const auto offset = block.offset;
       if (block.loop_header)
         a.align(asmjit::AlignMode::kCode, 16);
-      a.bind(block.label);
+      a.bind(block_label(block));
+      if (variant == 1 && block.loop_header) {
+        asmjit::Label slow = a.new_label();
+        a.cmp(asmjit::x86::byte_ptr(reg::kRegs, static_cast<std::int32_t>(kOffDoProcessSuspend)), 0);
+        a.jne(slow);
+        fast_bail_stubs.emplace_back(slow, offset);
+      }
       emitter.ResetBlockGuards();
 
       // The block whose code will follow this one's, which is the next in bytecode order - see
@@ -2443,7 +3062,8 @@ namespace base::asjit {
             break;
           }
 
-          ++result.opcodes_unimplemented[static_cast<std::uint8_t>(ins.opcode())];
+          if (current_variant == 0)
+            ++result.opcodes_unimplemented[static_cast<std::uint8_t>(ins.opcode())];
           const auto resume = blob_address + static_cast<std::uintptr_t>(pc) * sizeof(ByteCode);
           a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(resume)));
           a.jmp(publish_exit);
@@ -2553,47 +3173,7 @@ namespace base::asjit {
         }
 
         if (ins.opcode() == AngelScript::asBC_CallPtr) {
-          // The call a funcdef variable makes, and the only call in the language whose target is a
-          // value rather than a constant baked into the instruction. That is the whole of its shape:
-          // the pointer is a local, the interpreter reads it out of the frame and dispatches on what
-          // kind of function it turned out to be.
-          //
-          // Two of those kinds are handled by the helper and the rest are refused, and the refusal is
-          // what the branch below is for. `runtime::EnterFunctionPointer` reports one of the kinds it
-          // does not dispatch - an unbound variable, an imported function - by returning through this
-          // path untouched, and the instruction is then handed back to the interpreter at its own
-          // address, which re-runs it and reaches the outcome this does not. Nothing is half done on
-          // that path, so re-running it is exact rather than merely safe, and the two exits are one
-          // compare apart because neither can be chosen at translation time: the kind is a value in
-          // the script.
-          //
-          // The published `programPointer` is this instruction, not the one after it, which is where
-          // this differs from the two call translations above. The interpreter publishes the same
-          // value - its handler stores the registers before it looks at the callee and advances the
-          // context's copy only once a branch has been taken - and the helper advances it there, on
-          // the far side of the decision, so that the hand-back cannot leave a resume point behind.
-          publish_registers(pc);
-
-          a.mov(asmjit::x86::rcx, reg::kRegs);
-          a.mov(asmjit::x86::edx, asmjit::Imm(ins.sword0()));
-          call_native(reinterpret_cast<std::uintptr_t>(&runtime::EnterFunctionPointer));
-
-          // 0: hand back to the interpreter at this instruction; 1: the callee frame is current, so
-          // leave through a bare epilogue; 2: the call completed and the caller continues here.
-          const auto hand_back_interpreter = a.new_label();
-          const auto callee_current = a.new_label();
-          const auto continue_caller = a.new_label();
-          a.cmp(asmjit::x86::al, asmjit::Imm(2));
-          a.je(continue_caller);
-          a.test(asmjit::x86::al, asmjit::x86::al);
-          a.je(hand_back_interpreter);
-          a.jmp(callee_current);
-          call_interpreter_stubs.emplace_back(hand_back_interpreter, pc);
-          call_handback_stubs.push_back(callee_current);
-
-          a.bind(continue_caller);
-          a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
-          a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+          emit_fast_callptr(ins.sword0(), pc, next);
           bail_if_engine_changed(next);
 
           block.emitted = true;
@@ -2614,6 +3194,327 @@ namespace base::asjit {
         // path's null check, its exception and its value-register write, and sets the field itself -
         // and it is exactly the marshaller the instruction exists to avoid paying for. The emitter's
         // `asBC_Thiscall1` paragraph has the measurements; they are what the default is set from.
+        if (ins.opcode() == AngelScript::asBC_VAR && next < length && find_block(next) == nullptr) {
+          const Instruction psh(blob + next);
+          const auto psh_size = psh.size();
+          const std::int64_t after_psh = next + psh_size;
+          if (psh.opcode() == AngelScript::asBC_PshVPtr && psh_size != 0 &&
+              after_psh < length && find_block(after_psh) == nullptr) {
+            const Instruction getref(blob + after_psh);
+            const auto get_size = getref.size();
+            const std::int64_t after_get = after_psh + get_size;
+            if (getref.opcode() == AngelScript::asBC_GETREF && get_size != 0 &&
+                getref.word0() == 2 && after_get < length && find_block(after_get) == nullptr) {
+              const Instruction call(blob + after_get);
+              const auto call_op = call.opcode();
+              const bool call_allowed = call_op == AngelScript::asBC_CALLSYS ||
+                                        (options.translate_object_method_calls && call_op == AngelScript::asBC_Thiscall1);
+              if (call_allowed) {
+                const auto* script_engine = reinterpret_cast<const AngelScript::asCScriptEngine*>(engine_address);
+                const auto function_id = call.integer();
+                const AngelScript::asCScriptFunction* descr = nullptr;
+                if (function_id >= 0 &&
+                    static_cast<AngelScript::asUINT>(function_id) < script_engine->scriptFunctions.GetLength())
+                  descr = script_engine->scriptFunctions[static_cast<AngelScript::asUINT>(function_id)];
+                DirectCallPlan plan;
+                if (BuildDirectCallPlan(descr, plan) && plan.arg_count == 2 && plan.host_slots <= 2 &&
+                    plan.pop_dwords == 4 && !plan.args[0].fp && !plan.args[1].fp &&
+                    plan.args[0].size == 8 && plan.args[1].size == 8 &&
+                    plan.args[0].src_offset == 0 && plan.args[1].src_offset == 8) {
+                  const std::int64_t call_next = after_get + call.size();
+                  publish_registers(after_get);
+                  if (plan.return_type_info != 0) {
+                    a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(plan.return_type_info)));
+                    a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectType)),
+                          asmjit::x86::rax);
+                  } else {
+                    a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectType)), 0);
+                  }
+                  a.mov(asmjit::x86::r10,
+                        asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+                  a.mov(asmjit::x86::r11,
+                        asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(descr))));
+                  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), asmjit::x86::r11);
+
+                  load_var64(psh.var0(), asmjit::x86::r8);
+                  a.lea(asmjit::x86::r9,
+                        asmjit::x86::ptr(reg::kFramePointer,
+                                         -ins.var0() * static_cast<std::int32_t>(kDwordSize)));
+                  if (plan.uses_stack_object) {
+                    asmjit::Label null_object = a.new_label();
+                    a.test(asmjit::x86::r8, asmjit::x86::r8);
+                    a.je(null_object);
+                    fault_stubs.emplace_back(null_object, static_cast<std::uint32_t>(after_get));
+                  }
+                  a.mov(asmjit::x86::rcx, reg::kRegs);
+                  a.mov(asmjit::x86::rdx, asmjit::Imm(static_cast<std::uint64_t>(plan.target)));
+                  std::uintptr_t helper = 0;
+                  if (!plan.return_float) {
+                    helper = reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast2);
+                  } else if (plan.return_size == 1) {
+                    helper = reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF2);
+                  } else {
+                    helper = reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD2);
+                  }
+                  call_native(helper);
+
+                  a.mov(asmjit::x86::r10,
+                        asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+                  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), 0);
+                  if (plan.return_handle) {
+                    a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectRegister)),
+                          asmjit::x86::rax);
+                  } else if (plan.return_size == 1) {
+                    a.mov(reg::kValueRegister.r32(), asmjit::x86::eax);
+                  } else {
+                    a.mov(reg::kValueRegister, asmjit::x86::rax);
+                  }
+                  bail_if_engine_changed(call_next);
+
+                  block.emitted = true;
+                  count_translated(ins.opcode());
+                  count_translated(psh.opcode());
+                  count_translated(getref.opcode());
+                  count_translated(call_op);
+                  pc = static_cast<std::uint32_t>(call_next);
+                  continue;
+                }
+              }
+            }
+          }
+        }
+
+        if (next < length && find_block(next) == nullptr &&
+            (ins.opcode() == AngelScript::asBC_PSF || ins.opcode() == AngelScript::asBC_PshV4 ||
+             ins.opcode() == AngelScript::asBC_PshV8 || ins.opcode() == AngelScript::asBC_PshC4 ||
+             ins.opcode() == AngelScript::asBC_PshC8 || ins.opcode() == AngelScript::asBC_PshVPtr ||
+             ins.opcode() == AngelScript::asBC_PGA)) {
+          struct PushedArg {
+            AngelScript::asEBCInstr op = AngelScript::asBC_PopPtr;
+            std::int32_t var = 0;
+            std::uint64_t imm = 0;
+            std::uint8_t size = 0;
+            std::int32_t stack_offset = 0;
+          };
+          std::array<PushedArg, 4> pushes{};
+          std::size_t push_count = 0;
+          std::int64_t cursor = pc;
+          bool pattern_ok = true;
+          while (cursor < length && push_count < pushes.size()) {
+            if (cursor != pc && find_block(cursor) != nullptr) {
+              pattern_ok = false;
+              break;
+            }
+            const Instruction p(blob + cursor);
+            PushedArg pa;
+            pa.op = p.opcode();
+            if (pa.op == AngelScript::asBC_PSF) {
+              pa.var = p.var0();
+              pa.size = 8;
+            } else if (pa.op == AngelScript::asBC_PshV4) {
+              pa.var = p.var0();
+              pa.size = 4;
+            } else if (pa.op == AngelScript::asBC_PshV8 || pa.op == AngelScript::asBC_PshVPtr) {
+              pa.var = p.var0();
+              pa.size = 8;
+            } else if (pa.op == AngelScript::asBC_PshC4) {
+              pa.imm = p.dword();
+              pa.size = 4;
+            } else if (pa.op == AngelScript::asBC_PshC8) {
+              pa.imm = p.qword();
+              pa.size = 8;
+            } else if (pa.op == AngelScript::asBC_PGA) {
+              pa.imm = p.pointer();
+              pa.size = 8;
+            } else {
+              break;
+            }
+            if (p.size() == 0) {
+              pattern_ok = false;
+              break;
+            }
+            pushes[push_count++] = pa;
+            cursor += p.size();
+            if (cursor >= length)
+              break;
+            const Instruction after(blob + cursor);
+            const auto next_op = after.opcode();
+            if (after.size() == 0 ||
+                (next_op != AngelScript::asBC_PSF && next_op != AngelScript::asBC_PshV4 &&
+                 next_op != AngelScript::asBC_PshV8 && next_op != AngelScript::asBC_PshC4 &&
+                 next_op != AngelScript::asBC_PshC8 && next_op != AngelScript::asBC_PshVPtr &&
+                 next_op != AngelScript::asBC_PGA))
+              break;
+          }
+          if (pattern_ok && push_count > 0 && cursor < length && find_block(cursor) == nullptr) {
+            std::int32_t cumulative = 0;
+            for (std::size_t pi = push_count; pi-- > 0;) {
+              pushes[pi].stack_offset = cumulative;
+              cumulative += pushes[pi].size;
+            }
+            const Instruction call(blob + cursor);
+            const auto call_op = call.opcode();
+            const bool call_allowed = call_op == AngelScript::asBC_CALLSYS ||
+                                      (options.translate_object_method_calls && call_op == AngelScript::asBC_Thiscall1);
+            if (call_allowed) {
+              const auto* script_engine = reinterpret_cast<const AngelScript::asCScriptEngine*>(engine_address);
+              const auto function_id = call.integer();
+              const AngelScript::asCScriptFunction* descr = nullptr;
+              if (function_id >= 0 &&
+                  static_cast<AngelScript::asUINT>(function_id) < script_engine->scriptFunctions.GetLength())
+                descr = script_engine->scriptFunctions[static_cast<AngelScript::asUINT>(function_id)];
+              DirectCallPlan plan;
+              if (BuildDirectCallPlan(descr, plan) && plan.arg_count == push_count &&
+                  plan.pop_dwords * static_cast<std::int32_t>(kDwordSize) == cumulative &&
+                  plan.arg_count > 0 && plan.arg_count <= 2 && plan.host_slots <= 2) {
+                std::array<std::size_t, 4> arg_push{};
+                bool plan_ok = true;
+                for (std::size_t ai = 0; ai < plan.arg_count; ++ai) {
+                  const auto& arg = plan.args[ai];
+                  if (arg.fp) {
+                    plan_ok = false;
+                    break;
+                  }
+                  bool found = false;
+                  for (std::size_t pi = 0; pi < push_count; ++pi) {
+                    if (pushes[pi].stack_offset == arg.src_offset && pushes[pi].size == arg.size) {
+                      for (std::size_t prev = 0; prev < ai; ++prev) {
+                        if (arg_push[prev] == pi)
+                          found = false;
+                      }
+                      if (!found) {
+                        arg_push[ai] = pi;
+                        found = true;
+                        break;
+                      }
+                    }
+                  }
+                  if (!found) {
+                    plan_ok = false;
+                    break;
+                  }
+                }
+                if (plan_ok) {
+                  const std::int64_t call_next = cursor + call.size();
+                  publish_registers(cursor);
+                  if (plan.return_type_info != 0) {
+                    a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(plan.return_type_info)));
+                    a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectType)),
+                          asmjit::x86::rax);
+                  } else {
+                    a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectType)), 0);
+                  }
+                  a.mov(asmjit::x86::r10,
+                        asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+                  a.mov(asmjit::x86::r11,
+                        asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(descr))));
+                  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), asmjit::x86::r11);
+
+                  const auto load_arg_into = [&](const PushedArg& pa, const asmjit::x86::Gp& dst) {
+                    if (pa.op == AngelScript::asBC_PSF) {
+                      a.lea(dst, asmjit::x86::ptr(reg::kFramePointer,
+                                                  -pa.var * static_cast<std::int32_t>(kDwordSize)));
+                      return;
+                    }
+                    if (pa.op == AngelScript::asBC_PshC4) {
+                      a.mov(dst.r32(), asmjit::Imm(static_cast<std::uint32_t>(pa.imm)));
+                      return;
+                    }
+                    if (pa.op == AngelScript::asBC_PshC8 || pa.op == AngelScript::asBC_PGA) {
+                      a.mov(dst, asmjit::Imm(pa.imm));
+                      return;
+                    }
+                    const PromotedVar* promoted = nullptr;
+                    for (std::size_t pi = 0; pi < abi.promoted_count; ++pi) {
+                      if (abi.promoted[pi].var == pa.var) {
+                        promoted = &abi.promoted[pi];
+                        break;
+                      }
+                    }
+                    const bool wide = pa.size == 8;
+                    if (promoted != nullptr && promoted->is_xmm) {
+                      if (wide)
+                        a.movq(dst, promoted->vec);
+                      else
+                        a.movd(dst.r32(), promoted->vec);
+                    } else if (promoted != nullptr) {
+                      if (wide)
+                        a.mov(dst, promoted->reg);
+                      else
+                        a.mov(dst.r32(), promoted->reg.r32());
+                    } else if (wide) {
+                      a.mov(dst, asmjit::x86::qword_ptr(
+                                    reg::kFramePointer,
+                                    -pa.var * static_cast<std::int32_t>(kDwordSize)));
+                    } else {
+                      a.mov(dst.r32(), asmjit::x86::dword_ptr(
+                                           reg::kFramePointer,
+                                           -pa.var * static_cast<std::int32_t>(kDwordSize)));
+                    }
+                  };
+
+                  for (std::size_t ai = 0; ai < plan.arg_count; ++ai) {
+                    const auto dst = ai == 0 ? asmjit::x86::r8 : asmjit::x86::r9;
+                    load_arg_into(pushes[arg_push[ai]], dst);
+                  }
+                  if (plan.uses_stack_object) {
+                    std::size_t obj_ai = 0;
+                    for (std::size_t ai = 0; ai < plan.arg_count; ++ai) {
+                      if (plan.args[ai].src_offset == 0)
+                        obj_ai = ai;
+                    }
+                    const PushedArg& obj_push = pushes[arg_push[obj_ai]];
+                    if (obj_push.op != AngelScript::asBC_PSF) {
+                      const auto obj_reg = obj_ai == 0 ? asmjit::x86::r8 : asmjit::x86::r9;
+                      asmjit::Label null_object = a.new_label();
+                      a.test(obj_reg, obj_reg);
+                      a.je(null_object);
+                      fault_stubs.emplace_back(null_object, static_cast<std::uint32_t>(cursor));
+                    }
+                  }
+                  a.mov(asmjit::x86::rcx, reg::kRegs);
+                  a.mov(asmjit::x86::rdx, asmjit::Imm(static_cast<std::uint64_t>(plan.target)));
+                  auto helper = reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast0);
+                  if (!plan.return_float) {
+                    helper = plan.arg_count == 1 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast1)
+                             : plan.arg_count == 2 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast2)
+                                                   : reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast0);
+                  } else if (plan.return_size == 1) {
+                    helper = plan.arg_count == 1 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF1)
+                             : plan.arg_count == 2 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF2)
+                                                   : reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF0);
+                  } else {
+                    helper = plan.arg_count == 1 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD1)
+                             : plan.arg_count == 2 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD2)
+                                                   : reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD0);
+                  }
+                  call_native(helper);
+
+                  a.mov(asmjit::x86::r10,
+                        asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+                  a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), 0);
+                  if (plan.return_handle) {
+                    a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectRegister)),
+                          asmjit::x86::rax);
+                  } else if (plan.return_size == 1) {
+                    a.mov(reg::kValueRegister.r32(), asmjit::x86::eax);
+                  } else {
+                    a.mov(reg::kValueRegister, asmjit::x86::rax);
+                  }
+                  bail_if_engine_changed(call_next);
+
+                  block.emitted = true;
+                  for (std::size_t pi = 0; pi < push_count; ++pi)
+                    count_translated(pushes[pi].op);
+                  count_translated(call_op);
+                  pc = static_cast<std::uint32_t>(call_next);
+                  continue;
+                }
+              }
+            }
+          }
+        }
+
         if (ins.opcode() == AngelScript::asBC_CALLSYS ||
             (options.translate_object_method_calls && ins.opcode() == AngelScript::asBC_Thiscall1)) {
           // Direct host call for the signatures the Win64 ABI expresses without engine help. The
@@ -2653,57 +3554,88 @@ namespace base::asjit {
               // Pre-marshal into the host-slot buffer and call through the guarded helper, which
               // wraps CallX64 in the engine's C++ exception conversion. Calls made directly from
               // generated code would have no catch frame for a throwing native.
-              const std::int32_t kStructOffset = 32;
-              const std::int32_t kFrameSize =
-                  kStructOffset + ((static_cast<std::int32_t>(sizeof(runtime::NativeCallArgs)) + 15) & ~15);
-              const std::int32_t all_base = kStructOffset +
-                  static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, all));
-              const std::int32_t floats_base = kStructOffset +
-                  static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, floats));
-              a.sub(asmjit::x86::rsp, kFrameSize);
-
-              for (std::size_t i = 0; i < plan.arg_count; ++i) {
-                const auto& arg = plan.args[i];
-                if (arg.size == 4)
-                  a.mov(asmjit::x86::eax,
-                        asmjit::x86::dword_ptr(reg::kStackPointer, arg.src_offset));
-                else
-                  a.mov(asmjit::x86::rax,
-                        asmjit::x86::qword_ptr(reg::kStackPointer, arg.src_offset));
-                const std::int32_t dest = all_base + static_cast<std::int32_t>(arg.slot) * 8;
-                a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, dest), asmjit::x86::rax);
-                if (arg.fp && arg.slot < 4) {
-                  const std::int32_t fdest = floats_base + static_cast<std::int32_t>(arg.slot) * 8;
-                  a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, fdest), asmjit::x86::rax);
-                }
-              }
-
-              a.mov(asmjit::x86::dword_ptr(
-                        asmjit::x86::rsp,
-                        kStructOffset +
-                            static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, param_size_bytes))),
-                    asmjit::Imm(static_cast<std::int32_t>(plan.host_slots) * 8));
-              const std::int32_t return_kind =
-                  plan.return_float ? (plan.return_size == 1 ? 1 : 2) : 0;
-              a.mov(asmjit::x86::dword_ptr(
-                        asmjit::x86::rsp,
-                        kStructOffset +
-                            static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, return_kind))),
-                    asmjit::Imm(return_kind));
-              bool fast_int_args = plan.host_slots <= 4;
+              bool fast_direct = plan.arg_count <= 2;
               for (std::size_t i = 0; i < plan.arg_count; ++i)
-                fast_int_args = fast_int_args && !plan.args[i].fp;
-              a.mov(asmjit::x86::dword_ptr(
-                        asmjit::x86::rsp,
-                        kStructOffset +
-                            static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, fast_int_args))),
-                    asmjit::Imm(fast_int_args ? 1 : 0));
+                fast_direct = fast_direct && !plan.args[i].fp;
+              if (fast_direct) {
+                a.mov(asmjit::x86::rcx, reg::kRegs);
+                a.mov(asmjit::x86::rdx, asmjit::Imm(static_cast<std::uint64_t>(plan.target)));
+                for (std::size_t i = 0; i < plan.arg_count; ++i) {
+                  const auto& arg = plan.args[i];
+                  const auto dst = i == 0 ? asmjit::x86::r8 : asmjit::x86::r9;
+                  if (arg.size == 4)
+                    a.mov(dst.r32(), asmjit::x86::dword_ptr(reg::kStackPointer, arg.src_offset));
+                  else
+                    a.mov(dst, asmjit::x86::qword_ptr(reg::kStackPointer, arg.src_offset));
+                }
+                std::uintptr_t helper = 0;
+                if (!plan.return_float) {
+                  helper = plan.arg_count == 0 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast0)
+                           : plan.arg_count == 1 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast1)
+                                                 : reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFast2);
+                } else if (plan.return_size == 1) {
+                  helper = plan.arg_count == 0 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF0)
+                           : plan.arg_count == 1 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF1)
+                                                 : reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastF2);
+                } else {
+                  helper = plan.arg_count == 0 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD0)
+                           : plan.arg_count == 1 ? reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD1)
+                                                 : reinterpret_cast<std::uintptr_t>(&runtime::CallNativeFastD2);
+                }
+                call_native(helper);
+              } else {
+                const std::int32_t kStructOffset = 32;
+                const std::int32_t kFrameSize =
+                    kStructOffset + ((static_cast<std::int32_t>(sizeof(runtime::NativeCallArgs)) + 15) & ~15);
+                const std::int32_t all_base = kStructOffset +
+                    static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, all));
+                const std::int32_t floats_base = kStructOffset +
+                    static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, floats));
+                a.sub(asmjit::x86::rsp, kFrameSize);
 
-              a.mov(asmjit::x86::rcx, reg::kRegs);
-              a.mov(asmjit::x86::rdx, asmjit::Imm(static_cast<std::uint64_t>(plan.target)));
-              a.lea(asmjit::x86::r8, asmjit::x86::ptr(asmjit::x86::rsp, kStructOffset));
-              call_native(reinterpret_cast<std::uintptr_t>(&runtime::CallNativeGuard));
-              a.add(asmjit::x86::rsp, kFrameSize);
+                for (std::size_t i = 0; i < plan.arg_count; ++i) {
+                  const auto& arg = plan.args[i];
+                  if (arg.size == 4)
+                    a.mov(asmjit::x86::eax,
+                          asmjit::x86::dword_ptr(reg::kStackPointer, arg.src_offset));
+                  else
+                    a.mov(asmjit::x86::rax,
+                          asmjit::x86::qword_ptr(reg::kStackPointer, arg.src_offset));
+                  const std::int32_t dest = all_base + static_cast<std::int32_t>(arg.slot) * 8;
+                  a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, dest), asmjit::x86::rax);
+                  if (arg.fp && arg.slot < 4) {
+                    const std::int32_t fdest = floats_base + static_cast<std::int32_t>(arg.slot) * 8;
+                    a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, fdest), asmjit::x86::rax);
+                  }
+                }
+
+                a.mov(asmjit::x86::dword_ptr(
+                          asmjit::x86::rsp,
+                          kStructOffset +
+                              static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, param_size_bytes))),
+                      asmjit::Imm(static_cast<std::int32_t>(plan.host_slots) * 8));
+                const std::int32_t return_kind =
+                    plan.return_float ? (plan.return_size == 1 ? 1 : 2) : 0;
+                a.mov(asmjit::x86::dword_ptr(
+                          asmjit::x86::rsp,
+                          kStructOffset +
+                              static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, return_kind))),
+                      asmjit::Imm(return_kind));
+                bool fast_int_args = plan.host_slots <= 4;
+                for (std::size_t i = 0; i < plan.arg_count; ++i)
+                  fast_int_args = fast_int_args && !plan.args[i].fp;
+                a.mov(asmjit::x86::dword_ptr(
+                          asmjit::x86::rsp,
+                          kStructOffset +
+                              static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, fast_int_args))),
+                      asmjit::Imm(fast_int_args ? 1 : 0));
+
+                a.mov(asmjit::x86::rcx, reg::kRegs);
+                a.mov(asmjit::x86::rdx, asmjit::Imm(static_cast<std::uint64_t>(plan.target)));
+                a.lea(asmjit::x86::r8, asmjit::x86::ptr(asmjit::x86::rsp, kStructOffset));
+                call_native(reinterpret_cast<std::uintptr_t>(&runtime::CallNativeGuard));
+                a.add(asmjit::x86::rsp, kFrameSize);
+              }
 
               a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
               a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), 0);
@@ -2887,6 +3819,7 @@ namespace base::asjit {
         if (ins.opcode() == AngelScript::asBC_FREE) {
           const auto* object_type = reinterpret_cast<const AngelScript::asITypeInfo*>(ins.pointer());
           if (object_type == nullptr) {
+            if (current_variant == 0)
             ++result.opcodes_unimplemented[static_cast<std::uint8_t>(ins.opcode())];
             emit_exit(pc);
             terminated = true;
@@ -2909,15 +3842,53 @@ namespace base::asjit {
               (object_flags & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
             // Fast path: another reference remains, so the engine's destructor and weakref checks are
             // not reached. The full Release stays in the helper when this is the last reference.
+            bool simple_release = true;
+            for (const auto* type = reinterpret_cast<const AngelScript::asCObjectType*>(object_type);
+                 type != nullptr && simple_release; type = type->derivedFrom) {
+              if ((type->flags & (AngelScript::asOBJ_GC | AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) != 0 ||
+                  type->beh.destruct != 0) {
+                simple_release = false;
+                break;
+              }
+              for (AngelScript::asUINT pi = 0; pi < type->properties.GetLength(); ++pi) {
+                const auto& prop_type = type->properties[pi]->type;
+                if (prop_type.IsObject() || prop_type.IsFuncdef()) {
+                  simple_release = false;
+                  break;
+                }
+              }
+            }
             asmjit::Label slow = a.new_label();
+            asmjit::Label check_last = a.new_label();
             a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffScriptObjectRefCount));
             a.cmp(asmjit::x86::ecx, 1);
-            a.jbe(slow);
+            if (simple_release)
+              a.jbe(check_last);
+            else
+              a.jbe(slow);
             a.and_(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffScriptObjectFlags),
                    static_cast<std::int32_t>(~kScriptObjectGcFlag & 0xFF));
             a.lock().sub(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffScriptObjectRefCount), 1);
             a.mov(slot, asmjit::Imm(0));
             a.jmp(done);
+
+            if (simple_release) {
+              a.bind(check_last);
+              a.cmp(asmjit::x86::ecx, 1);
+              a.jne(slow);
+              a.cmp(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffScriptObjectExtra), 0);
+              a.jne(slow);
+              a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffScriptObjectObjType));
+              a.mov(asmjit::x86::r11,
+                    asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
+              a.cmp(asmjit::x86::rax, asmjit::x86::r11);
+              a.jne(slow);
+              a.mov(asmjit::x86::rcx, asmjit::x86::r10);
+              a.mov(asmjit::x86::rdx, asmjit::x86::r11);
+              call_native(reinterpret_cast<std::uintptr_t>(&runtime::ReleaseSimpleScriptObject));
+              a.mov(slot, asmjit::Imm(0));
+              a.jmp(done);
+            }
 
             a.bind(slow);
             publish_registers(pc);
@@ -2945,9 +3916,108 @@ namespace base::asjit {
           continue;
         }
 
+        if (ins.opcode() == AngelScript::asBC_FuncPtr && next < length && find_block(next) == nullptr) {
+          const Instruction r1(blob + next);
+          const auto r1_size = r1.size();
+          const std::int64_t off2 = next + r1_size;
+          const auto* engine_obj = reinterpret_cast<const AngelScript::asCScriptEngine*>(engine_address);
+          const auto* func_type =
+              reinterpret_cast<const AngelScript::asITypeInfo*>(&engine_obj->functionBehaviours);
+          if (r1.opcode() == AngelScript::asBC_RefCpyV && r1_size != 0 &&
+              reinterpret_cast<const AngelScript::asITypeInfo*>(r1.pointer()) == func_type &&
+              off2 < length && find_block(off2) == nullptr) {
+            const Instruction pop1(blob + off2);
+            const auto pop1_size = pop1.size();
+            const std::int64_t off3 = off2 + pop1_size;
+            if (pop1.opcode() == AngelScript::asBC_PopPtr && pop1_size != 0 &&
+                off3 < length && find_block(off3) == nullptr) {
+              const Instruction psh(blob + off3);
+              const auto psh_size = psh.size();
+              const std::int64_t off4 = off3 + psh_size;
+              const int temp = r1.var0();
+              if (psh.opcode() == AngelScript::asBC_PshVPtr && psh_size != 0 && psh.var0() == temp &&
+                  off4 < length && find_block(off4) == nullptr) {
+                const Instruction r2(blob + off4);
+                const auto r2_size = r2.size();
+                const std::int64_t off5 = off4 + r2_size;
+                if (r2.opcode() == AngelScript::asBC_RefCpyV && r2_size != 0 &&
+                    reinterpret_cast<const AngelScript::asITypeInfo*>(r2.pointer()) == func_type &&
+                    r2.var0() != temp && off5 < length && find_block(off5) == nullptr) {
+                  const Instruction free_ins(blob + off5);
+                  const auto free_size = free_ins.size();
+                  const std::int64_t off6 = off5 + free_size;
+                  const int dest = r2.var0();
+                  if (free_ins.opcode() == AngelScript::asBC_FREE && free_size != 0 &&
+                      free_ins.var0() == temp &&
+                      reinterpret_cast<const AngelScript::asITypeInfo*>(free_ins.pointer()) == func_type &&
+                      off6 < length && find_block(off6) == nullptr) {
+                    const Instruction pop2(blob + off6);
+                    const auto pop2_size = pop2.size();
+                    const std::int64_t after_all = off6 + pop2_size;
+                    if (pop2.opcode() == AngelScript::asBC_PopPtr && pop2_size != 0 &&
+                        after_all <= length) {
+                      a.lea(asmjit::x86::r10,
+                            asmjit::x86::ptr(reg::kFramePointer,
+                                             -dest * static_cast<std::int32_t>(kDwordSize)));
+                      a.mov(asmjit::x86::r11, asmjit::Imm(static_cast<std::uint64_t>(ins.pointer())));
+                      asmjit::Label slow = a.new_label();
+                      asmjit::Label release_done = a.new_label();
+                      asmjit::Label addref_done = a.new_label();
+                      asmjit::Label done = a.new_label();
+                      a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r10));
+                      a.test(asmjit::x86::rax, asmjit::x86::rax);
+                      a.jz(release_done);
+                      a.mov(asmjit::x86::ecx,
+                            asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptFunctionExternalRef));
+                      a.cmp(asmjit::x86::ecx, 1);
+                      a.jbe(slow);
+                      a.mov(asmjit::x86::byte_ptr(asmjit::x86::rax, kOffScriptFunctionGcFlag), 0);
+                      a.lock().sub(asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptFunctionExternalRef), 1);
+                      a.bind(release_done);
+                      a.test(asmjit::x86::r11, asmjit::x86::r11);
+                      a.jz(addref_done);
+                      a.mov(asmjit::x86::byte_ptr(asmjit::x86::r11, kOffScriptFunctionGcFlag), 0);
+                      a.lock().add(asmjit::x86::dword_ptr(asmjit::x86::r11, kOffScriptFunctionExternalRef), 1);
+                      a.bind(addref_done);
+                      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::r11);
+                      a.jmp(done);
+
+                      a.bind(slow);
+                      publish_registers(off4);
+                      a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
+                      a.mov(asmjit::x86::rdx, asmjit::x86::r10);
+                      a.mov(asmjit::x86::r8, asmjit::x86::r11);
+                      a.mov(asmjit::x86::r9,
+                            asmjit::Imm(static_cast<std::uint64_t>(
+                                reinterpret_cast<std::uintptr_t>(func_type))));
+                      call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignHandle));
+                      a.mov(reg::kValueRegister,
+                            asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+                      bail_if_engine_changed(after_all);
+                      a.bind(done);
+
+                      block.emitted = true;
+                      count_translated(ins.opcode());
+                      count_translated(r1.opcode());
+                      count_translated(pop1.opcode());
+                      count_translated(psh.opcode());
+                      count_translated(r2.opcode());
+                      count_translated(free_ins.opcode());
+                      count_translated(pop2.opcode());
+                      pc = static_cast<std::uint32_t>(after_all);
+                      continue;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
         if (ins.opcode() == AngelScript::asBC_REFCPY || ins.opcode() == AngelScript::asBC_RefCpyV) {
           const auto* object_type = reinterpret_cast<const AngelScript::asITypeInfo*>(ins.pointer());
           if (object_type == nullptr) {
+            if (current_variant == 0)
             ++result.opcodes_unimplemented[static_cast<std::uint8_t>(ins.opcode())];
             emit_exit(pc);
             terminated = true;
@@ -2969,78 +4039,7 @@ namespace base::asjit {
             a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(reg::kStackPointer));
           }
 
-          const auto object_flags = object_type->GetFlags();
-          if ((object_flags & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
-            if ((object_flags & AngelScript::asOBJ_SCRIPT_OBJECT) != 0) {
-              // Inline the refcount fast path when both sides are ordinary counted objects: release
-              // needs the engine only for the last reference, addref only for a resurrected object.
-              asmjit::Label slow = a.new_label();
-              asmjit::Label check_source = a.new_label();
-              asmjit::Label fast_mutate = a.new_label();
-              asmjit::Label release_done = a.new_label();
-              asmjit::Label addref_done = a.new_label();
-              asmjit::Label done = a.new_label();
-
-              a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r10));
-              a.test(asmjit::x86::rax, asmjit::x86::rax);
-              a.jz(check_source);
-              a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptObjectRefCount));
-              a.cmp(asmjit::x86::ecx, 1);
-              a.jbe(slow);
-
-              a.bind(check_source);
-              a.test(asmjit::x86::r11, asmjit::x86::r11);
-              a.jz(fast_mutate);
-              a.test(asmjit::x86::byte_ptr(asmjit::x86::r11, kOffScriptObjectFlags),
-                     static_cast<std::int32_t>(kScriptObjectHasReachedZero));
-              a.jne(slow);
-
-              a.bind(fast_mutate);
-              a.test(asmjit::x86::rax, asmjit::x86::rax);
-              a.jz(release_done);
-              a.and_(asmjit::x86::byte_ptr(asmjit::x86::rax, kOffScriptObjectFlags),
-                     static_cast<std::int32_t>(~kScriptObjectGcFlag & 0xFF));
-              a.lock().sub(asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptObjectRefCount), 1);
-              a.bind(release_done);
-
-              a.test(asmjit::x86::r11, asmjit::x86::r11);
-              a.jz(addref_done);
-              a.and_(asmjit::x86::byte_ptr(asmjit::x86::r11, kOffScriptObjectFlags),
-                     static_cast<std::int32_t>(~kScriptObjectGcFlag & 0xFF));
-              a.lock().add(asmjit::x86::dword_ptr(asmjit::x86::r11, kOffScriptObjectRefCount), 1);
-              a.bind(addref_done);
-
-              a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::r11);
-              a.jmp(done);
-
-              a.bind(slow);
-              publish_registers(pc);
-              a.mov(asmjit::x86::rcx, asmjit::x86::r10);
-              a.mov(asmjit::x86::rdx, asmjit::x86::r11);
-              call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignScriptHandle));
-              a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
-              bail_if_engine_changed(next);
-              a.bind(done);
-            } else {
-              publish_registers(pc);
-              a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
-              a.mov(asmjit::x86::rdx, asmjit::x86::r10);
-              a.mov(asmjit::x86::r8, asmjit::x86::r11);
-              a.mov(asmjit::x86::r9, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
-              call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignHandle));
-              a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
-              bail_if_engine_changed(next);
-            }
-          } else {
-            // A type that neither counts references nor has a destructor owns nothing that could
-            // raise, so there is nothing for the helper to do and the whole instruction is the store.
-            // There is no call on this path, which is why nothing is published either: every exit
-            // from the block writes the same three fields anyway, and no engine code runs in between
-            // to read them. A script that only moves handles of such a type pays one instruction
-            // where the interpreter pays a flag test and a branch.
-            a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::r11);
-          }
-
+          emit_handle_refcopy_update(object_type, pc, next);
           block.emitted = true;
           count_translated(ins.opcode());
           pc = static_cast<std::uint32_t>(next);
@@ -3088,6 +4087,12 @@ namespace base::asjit {
         }
 
         if (ins.opcode() == AngelScript::asBC_SUSPEND) {
+          if (variant == 1) {
+            block.emitted = true;
+            count_translated(ins.opcode());
+            pc = static_cast<std::uint32_t>(next);
+            continue;
+          }
           // Fast path: doProcessSuspend is clear, so there is nothing to service. The slow path is
           // out of line and runs the same sequence the interpreter's SUSPEND handler does: publish
           // the current position, call the line callback if one is installed, and suspend at the next
@@ -3130,7 +4135,22 @@ namespace base::asjit {
           // single-digit case counts these scripts contain. The chain is also the form that cannot
           // go wrong at the one point the interpreter itself leaves undefined: an out-of-range
           // selector, which a table jump would turn into a jump to an arbitrary address.
-          a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(abi.fp, -ins.var0() * static_cast<std::int32_t>(kDwordSize)));
+          {
+            const PromotedVar* selector = nullptr;
+            for (std::size_t pi = 0; pi < abi.promoted_count; ++pi) {
+              if (abi.promoted[pi].var == ins.var0()) {
+                selector = &abi.promoted[pi];
+                break;
+              }
+            }
+            if (selector != nullptr && !selector->is_xmm)
+              a.mov(asmjit::x86::eax, selector->reg.r32());
+            else if (selector != nullptr)
+              a.movd(asmjit::x86::eax, selector->vec);
+            else
+              a.mov(asmjit::x86::eax,
+                    asmjit::x86::dword_ptr(abi.fp, -ins.var0() * static_cast<std::int32_t>(kDwordSize)));
+          }
 
           std::uint32_t cursor = static_cast<std::uint32_t>(next);
           std::int32_t selector = 0;
@@ -3179,6 +4199,62 @@ namespace base::asjit {
           break;
         }
 
+        if (ins.opcode() == AngelScript::asBC_CpyRtoV4 && next < length && find_block(next) == nullptr) {
+          const Instruction not_ins(blob + next);
+          const auto not_size = not_ins.size();
+          const std::int64_t off_not = next;
+          const std::int64_t off_cpyv = off_not + not_size;
+          if (not_ins.opcode() == AngelScript::asBC_NOT && not_size != 0 &&
+              not_ins.var0() == ins.var0() && off_cpyv < length && find_block(off_cpyv) == nullptr) {
+            const Instruction cpyv(blob + off_cpyv);
+            const auto cpyv_size = cpyv.size();
+            const std::int64_t off_branch = off_cpyv + cpyv_size;
+            if (cpyv.opcode() == AngelScript::asBC_CpyVtoR4 && cpyv_size != 0 &&
+                cpyv.var0() == ins.var0() && off_branch < length && find_block(off_branch) == nullptr) {
+              const Instruction branch(blob + off_branch);
+              const auto branch_size = branch.size();
+              if ((branch.opcode() == AngelScript::asBC_JLowZ || branch.opcode() == AngelScript::asBC_JLowNZ ||
+                   branch.opcode() == AngelScript::asBC_JZ || branch.opcode() == AngelScript::asBC_JNZ) &&
+                  branch_size != 0 && off_branch + branch_size <= length) {
+                const std::int64_t after_branch = off_branch + branch_size;
+                const std::int64_t target_dwords = after_branch + branch.displacement();
+                a.test(reg::kValueRegister.r8(), reg::kValueRegister.r8());
+                a.sete(asmjit::x86::al);
+                a.movzx(reg::kValueRegister.r32(), asmjit::x86::al);
+                const PromotedVar* promoted = nullptr;
+                for (std::size_t pi = 0; pi < abi.promoted_count; ++pi) {
+                  if (abi.promoted[pi].var == ins.var0()) {
+                    promoted = &abi.promoted[pi];
+                    break;
+                  }
+                }
+                if (promoted != nullptr && !promoted->is_xmm)
+                  a.mov(promoted->reg.r32(), reg::kValueRegister.r32());
+                else if (promoted != nullptr)
+                  a.movd(promoted->vec, reg::kValueRegister.r32());
+                else
+                  a.mov(asmjit::x86::dword_ptr(abi.fp, -ins.var0() * static_cast<std::int32_t>(kDwordSize)),
+                        reg::kValueRegister.r32());
+                const bool jump_if_zero = branch.opcode() == AngelScript::asBC_JLowZ || branch.opcode() == AngelScript::asBC_JZ;
+                a.test(reg::kValueRegister.r8(), reg::kValueRegister.r8());
+                emit_conditional_transfer(target_dwords, after_branch, [&](const asmjit::Label& destination) {
+                  if (jump_if_zero)
+                    a.je(destination);
+                  else
+                    a.jne(destination);
+                });
+                block.emitted = true;
+                count_translated(ins.opcode());
+                count_translated(not_ins.opcode());
+                count_translated(cpyv.opcode());
+                count_translated(branch.opcode());
+                terminated = true;
+                break;
+              }
+            }
+          }
+        }
+
         if (IsConditionalBranch(ins.opcode())) {
           // Two exits and one branch: the test goes to whichever of the two paths is not the one the
           // code after it falls into, and each path pays one transfer. This is the shape a condition is
@@ -3221,6 +4297,20 @@ namespace base::asjit {
                   id = asmjit::x86::Inst::kIdSar;
                 emitter.FoldShift32(id, follower.var0(), follower.var1(),
                                     static_cast<std::int32_t>(ins.dword()));
+                folded = true;
+              } else if ((follower.opcode() == AngelScript::asBC_BSLL64 ||
+                          follower.opcode() == AngelScript::asBC_BSRL64 ||
+                          follower.opcode() == AngelScript::asBC_BSRA64) &&
+                         follower.var2() == ins.var0()) {
+                if (follower.var0() != ins.var0())
+                  emitter.FoldStore32(ins.var0(), ins.dword());
+                unsigned id = asmjit::x86::Inst::kIdShl;
+                if (follower.opcode() == AngelScript::asBC_BSRL64)
+                  id = asmjit::x86::Inst::kIdShr;
+                else if (follower.opcode() == AngelScript::asBC_BSRA64)
+                  id = asmjit::x86::Inst::kIdSar;
+                emitter.FoldShift64(id, follower.var0(), follower.var1(),
+                                    static_cast<std::int32_t>(ins.dword() & 63));
                 folded = true;
               } else if ((follower.opcode() == AngelScript::asBC_ADDIi ||
                           follower.opcode() == AngelScript::asBC_SUBIi ||
@@ -3319,6 +4409,21 @@ namespace base::asjit {
                 emitter.FoldShift64(id, follower.var0(), follower.var1(),
                                     static_cast<std::int32_t>(ins.qword() & 63));
                 folded = true;
+              } else if (follower.opcode() == AngelScript::asBC_ADDi64 ||
+                         follower.opcode() == AngelScript::asBC_SUBi64) {
+                const bool is_add = follower.opcode() == AngelScript::asBC_ADDi64;
+                const bool lhs_const = follower.var1() == ins.var0();
+                const bool rhs_const = follower.var2() == ins.var0();
+                if (rhs_const != lhs_const) {
+                  const std::int32_t other = rhs_const ? follower.var1() : follower.var2();
+                  if (is_add || rhs_const) {
+                    if (follower.var0() != ins.var0())
+                      emitter.FoldStore64(ins.var0(), ins.qword());
+                    emitter.FoldAddSubImmediate64(follower.var0(), other,
+                                                  static_cast<std::int64_t>(ins.qword()), is_add);
+                    folded = true;
+                  }
+                }
               } else if ((follower.opcode() == AngelScript::asBC_NEGi64 ||
                           follower.opcode() == AngelScript::asBC_BNOT64) &&
                          follower.var0() == ins.var0()) {
@@ -3441,6 +4546,55 @@ namespace base::asjit {
           }
         }
 
+        // A comparison whose -1/0/1 result is immediately converted to a boolean does not need the
+        // intermediate value materialised.
+        if (IsFusibleCompare(ins.opcode()) && ins.opcode() != AngelScript::asBC_CMPf &&
+            ins.opcode() != AngelScript::asBC_CMPd && ins.opcode() != AngelScript::asBC_CMPIf &&
+            next < length && find_block(next) == nullptr) {
+          const Instruction test(blob + next);
+          const auto test_size = test.size();
+          if (IsBoolTestOpcode(test.opcode()) && test_size != 0 && next + test_size <= length) {
+            const std::int64_t after_test = next + test_size;
+            if (after_test < length && find_block(after_test) == nullptr) {
+              const Instruction store(blob + after_test);
+              const auto store_size = store.size();
+              if (store.opcode() == AngelScript::asBC_CpyRtoV4 && store_size != 0 &&
+                  after_test + store_size <= length &&
+                  !ValueRegisterLiveAt(value_register_liveness, after_test + store_size, length)) {
+                const PromotedVar* promoted = nullptr;
+                for (std::size_t pi = 0; pi < abi.promoted_count; ++pi) {
+                  if (abi.promoted[pi].var == store.var0()) {
+                    promoted = &abi.promoted[pi];
+                    break;
+                  }
+                }
+                if (promoted != nullptr && !promoted->is_xmm) {
+                  EmitDirectCompareBool(a, abi, ins, test.opcode(), promoted->reg.r32());
+                } else {
+                  EmitDirectCompareBool(a, abi, ins, test.opcode(), asmjit::x86::eax);
+                  if (promoted != nullptr)
+                    a.movd(promoted->vec, asmjit::x86::eax);
+                  else
+                    a.mov(asmjit::x86::dword_ptr(abi.fp, -store.var0() * static_cast<std::int32_t>(kDwordSize)),
+                          asmjit::x86::eax);
+                }
+                block.emitted = true;
+                count_translated(ins.opcode());
+                count_translated(test.opcode());
+                count_translated(store.opcode());
+                pc = static_cast<std::uint32_t>(after_test + store_size);
+                continue;
+              }
+            }
+            EmitDirectCompareBool(a, abi, ins, test.opcode(), reg::kValueRegister.r32());
+            block.emitted = true;
+            count_translated(ins.opcode());
+            count_translated(test.opcode());
+            pc = static_cast<std::uint32_t>(after_test);
+            continue;
+          }
+        }
+
         // A comparison immediately followed by the conditional branch that tests it needs neither the
         // -1/0/1 materialisation nor the value-register store when nothing past the branch reads it.
         if (IsFusibleCompare(ins.opcode()) && next < length &&
@@ -3545,6 +4699,269 @@ namespace base::asjit {
           }
         }
 
+        if (ins.opcode() == AngelScript::asBC_LDV && next < length && find_block(next) == nullptr) {
+          const Instruction follower(blob + next);
+          const auto follower_size = follower.size();
+          const auto follower_op = follower.opcode();
+          const std::int64_t after_follower = next + follower_size;
+          if (follower_size != 0 && after_follower <= length &&
+              !branch_target_mark[static_cast<std::size_t>(next)]) {
+            const PromotedVar* promoted = nullptr;
+            for (std::size_t pi = 0; pi < abi.promoted_count; ++pi) {
+              if (abi.promoted[pi].var == ins.var0()) {
+                promoted = &abi.promoted[pi];
+                break;
+              }
+            }
+            if (!ValueRegisterLiveAt(value_register_liveness, after_follower, length) &&
+                (follower_op == AngelScript::asBC_INCi || follower_op == AngelScript::asBC_DECi ||
+                 follower_op == AngelScript::asBC_INCi64 || follower_op == AngelScript::asBC_DECi64)) {
+              const bool wide = follower_op == AngelScript::asBC_INCi64 || follower_op == AngelScript::asBC_DECi64;
+              const bool inc = follower_op == AngelScript::asBC_INCi || follower_op == AngelScript::asBC_INCi64;
+              const asmjit::Operand target =
+                  (promoted != nullptr && !promoted->is_xmm)
+                      ? (wide ? asmjit::Operand(promoted->reg) : asmjit::Operand(promoted->reg.r32()))
+                      : (wide ? asmjit::Operand(asmjit::x86::qword_ptr(
+                                    abi.fp, -ins.var0() * static_cast<std::int32_t>(kDwordSize)))
+                              : asmjit::Operand(asmjit::x86::dword_ptr(
+                                    abi.fp, -ins.var0() * static_cast<std::int32_t>(kDwordSize))));
+              a.emit(inc ? asmjit::x86::Inst::kIdAdd : asmjit::x86::Inst::kIdSub, target, asmjit::Imm(1));
+              block.emitted = true;
+              count_translated(ins.opcode());
+              count_translated(follower_op);
+              pc = static_cast<std::uint32_t>(after_follower);
+              continue;
+            }
+            if (!ValueRegisterLiveAt(value_register_liveness, after_follower, length) &&
+                (follower_op == AngelScript::asBC_INCf || follower_op == AngelScript::asBC_DECf ||
+                 follower_op == AngelScript::asBC_INCd || follower_op == AngelScript::asBC_DECd)) {
+              const bool wide = follower_op == AngelScript::asBC_INCd || follower_op == AngelScript::asBC_DECd;
+              const bool inc = follower_op == AngelScript::asBC_INCf || follower_op == AngelScript::asBC_INCd;
+              const unsigned inst = wide ? (inc ? asmjit::x86::Inst::kIdAddsd : asmjit::x86::Inst::kIdSubsd)
+                                         : (inc ? asmjit::x86::Inst::kIdAddss : asmjit::x86::Inst::kIdSubss);
+              const std::uint64_t bits = wide ? 0x3FF0000000000000ull : 0x3F800000ull;
+              const auto constant = abi.constants->Intern(a, bits, wide ? 8 : 4);
+              const auto mem = wide ? asmjit::x86::qword_ptr(abi.fp, -ins.var0() * static_cast<std::int32_t>(kDwordSize))
+                                    : asmjit::x86::dword_ptr(abi.fp, -ins.var0() * static_cast<std::int32_t>(kDwordSize));
+              if (promoted != nullptr && promoted->is_xmm) {
+                a.emit(inst, promoted->vec, constant);
+              } else if (promoted != nullptr) {
+                if (wide)
+                  a.movq(asmjit::x86::xmm0, promoted->reg);
+                else
+                  a.movd(asmjit::x86::xmm0, promoted->reg.r32());
+                a.emit(inst, asmjit::x86::xmm0, constant);
+                if (wide)
+                  a.movq(promoted->reg, asmjit::x86::xmm0);
+                else
+                  a.movd(promoted->reg.r32(), asmjit::x86::xmm0);
+              } else {
+                if (wide)
+                  a.movsd(asmjit::x86::xmm0, mem);
+                else
+                  a.movss(asmjit::x86::xmm0, mem);
+                a.emit(inst, asmjit::x86::xmm0, constant);
+                if (wide)
+                  a.movsd(mem, asmjit::x86::xmm0);
+                else
+                  a.movss(mem, asmjit::x86::xmm0);
+              }
+              block.emitted = true;
+              count_translated(ins.opcode());
+              count_translated(follower_op);
+              pc = static_cast<std::uint32_t>(after_follower);
+              continue;
+            }
+            if ((follower_op == AngelScript::asBC_RDR4 || follower_op == AngelScript::asBC_INCi ||
+                 follower_op == AngelScript::asBC_DECi) &&
+                find_block(after_follower) == nullptr && after_follower < length) {
+              const Instruction second(blob + after_follower);
+              const auto second_size = second.size();
+              const std::int64_t after_second = after_follower + second_size;
+              if (second_size != 0 && after_second <= length &&
+                  find_block(after_follower) == nullptr &&
+                  !branch_target_mark[static_cast<std::size_t>(after_follower)] &&
+                  !ValueRegisterLiveAt(value_register_liveness, after_second, length)) {
+                const bool post = follower_op == AngelScript::asBC_RDR4 &&
+                                  (second.opcode() == AngelScript::asBC_INCi || second.opcode() == AngelScript::asBC_DECi);
+                const bool pre = (follower_op == AngelScript::asBC_INCi || follower_op == AngelScript::asBC_DECi) &&
+                                 second.opcode() == AngelScript::asBC_RDR4;
+                if (post || pre) {
+                  const std::int32_t temp = post ? follower.var0() : second.var0();
+                  const auto inc_op = post ? second.opcode() : follower_op;
+                  const bool inc = inc_op == AngelScript::asBC_INCi;
+                  if (!post) {
+                    emitter.FoldAddSubImmediate32(ins.var0(), ins.var0(), 1, inc);
+                    emitter.FoldCopyVar32(temp, ins.var0());
+                  } else {
+                    emitter.FoldCopyVar32(temp, ins.var0());
+                    emitter.FoldAddSubImmediate32(ins.var0(), ins.var0(), 1, inc);
+                  }
+                  block.emitted = true;
+                  count_translated(ins.opcode());
+                  count_translated(follower_op);
+                  count_translated(second.opcode());
+                  pc = static_cast<std::uint32_t>(after_second);
+                  continue;
+                }
+              }
+            }
+          }
+        }
+
+        if (ins.opcode() == AngelScript::asBC_PshVPtr && next < length && find_block(next) == nullptr) {
+          const Instruction refcpy(blob + next);
+          const auto refcpy_size = refcpy.size();
+          const std::int64_t after_refcpy = next + refcpy_size;
+          if (refcpy.opcode() == AngelScript::asBC_RefCpyV && refcpy_size != 0 &&
+              after_refcpy < length && find_block(after_refcpy) == nullptr) {
+            const Instruction pop(blob + after_refcpy);
+            const auto pop_size = pop.size();
+            const auto* type = reinterpret_cast<const AngelScript::asITypeInfo*>(refcpy.pointer());
+            if (pop.opcode() == AngelScript::asBC_PopPtr && pop_size != 0 &&
+                after_refcpy + pop_size <= length && type != nullptr) {
+              const std::int64_t after_all = after_refcpy + pop_size;
+              load_var64(ins.var0(), asmjit::x86::r11);
+              if ((type->GetFlags() & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) != 0) {
+                store_var64(refcpy.var0(), asmjit::x86::r11);
+              } else {
+                a.lea(asmjit::x86::r10,
+                      asmjit::x86::ptr(reg::kFramePointer,
+                                       -refcpy.var0() * static_cast<std::int32_t>(kDwordSize)));
+                emit_handle_refcopy_update(type, next, after_all);
+              }
+              block.emitted = true;
+              count_translated(ins.opcode());
+              count_translated(refcpy.opcode());
+              count_translated(pop.opcode());
+              pc = static_cast<std::uint32_t>(after_all);
+              continue;
+            }
+          }
+        }
+
+        if (ins.opcode() == AngelScript::asBC_VAR && next < length && find_block(next) == nullptr) {
+          const Instruction pga(blob + next);
+          const auto pga_size = pga.size();
+          const std::int64_t after_pga = next + pga_size;
+          if ((pga.opcode() == AngelScript::asBC_PGA || pga.opcode() == AngelScript::asBC_FuncPtr) &&
+              pga_size != 0 && after_pga < length && find_block(after_pga) == nullptr) {
+            const Instruction getobjref(blob + after_pga);
+            const auto get_size = getobjref.size();
+            const std::int64_t after_get = after_pga + get_size;
+            if (getobjref.opcode() == AngelScript::asBC_GETOBJREF && get_size != 0 &&
+                getobjref.word0() == 2 && after_get < length && find_block(after_get) == nullptr) {
+              const Instruction refcpy(blob + after_get);
+              const auto refcpy_size = refcpy.size();
+              const std::int64_t after_refcpy = after_get + refcpy_size;
+              if (refcpy.opcode() == AngelScript::asBC_REFCPY && refcpy_size != 0 &&
+                  after_refcpy < length && find_block(after_refcpy) == nullptr) {
+                const Instruction pop(blob + after_refcpy);
+                const auto pop_size = pop.size();
+                const auto* type = reinterpret_cast<const AngelScript::asITypeInfo*>(refcpy.pointer());
+                if (pop.opcode() == AngelScript::asBC_PopPtr && pop_size != 0 &&
+                    after_refcpy + pop_size <= length && type != nullptr) {
+                  const std::int64_t after_all = after_refcpy + pop_size;
+                  load_var64(ins.var0(), asmjit::x86::r11);
+                  if ((type->GetFlags() & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) != 0) {
+                    a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(pga.pointer())));
+                    a.mov(asmjit::x86::qword_ptr(asmjit::x86::rax), asmjit::x86::r11);
+                  } else {
+                    a.mov(asmjit::x86::r10, asmjit::Imm(static_cast<std::uint64_t>(pga.pointer())));
+                    emit_handle_refcopy_update(type, after_get, after_all);
+                  }
+                  block.emitted = true;
+                  count_translated(ins.opcode());
+                  count_translated(pga.opcode());
+                  count_translated(getobjref.opcode());
+                  count_translated(refcpy.opcode());
+                  count_translated(pop.opcode());
+                  pc = static_cast<std::uint32_t>(after_all);
+                  continue;
+                }
+              }
+            }
+          }
+        }
+
+        if (ins.opcode() == AngelScript::asBC_PshVPtr && next < length && find_block(next) == nullptr) {
+          const Instruction pop(blob + next);
+          const auto pop_size = pop.size();
+          const std::int64_t after_pop = next + pop_size;
+          if (pop.opcode() == AngelScript::asBC_PopRPtr && pop_size != 0 &&
+              after_pop < length && find_block(after_pop) == nullptr) {
+            const Instruction mem(blob + after_pop);
+            const auto mem_size = mem.size();
+            const auto mem_op = mem.opcode();
+            const bool mem_read = mem_op == AngelScript::asBC_RDR1 || mem_op == AngelScript::asBC_RDR2 ||
+                                  mem_op == AngelScript::asBC_RDR4 || mem_op == AngelScript::asBC_RDR8;
+            const bool mem_write = mem_op == AngelScript::asBC_WRTV1 || mem_op == AngelScript::asBC_WRTV2 ||
+                                   mem_op == AngelScript::asBC_WRTV4 || mem_op == AngelScript::asBC_WRTV8;
+            if ((mem_read || mem_write) && mem_size != 0 && after_pop + mem_size <= length) {
+              asmjit::x86::Gp base;
+              bool base_ready = false;
+              const PromotedVar* ptr_promoted = nullptr;
+              for (std::size_t pi = 0; pi < abi.promoted_count; ++pi) {
+                if (abi.promoted[pi].var == ins.var0()) {
+                  ptr_promoted = &abi.promoted[pi];
+                  break;
+                }
+              }
+              if (ptr_promoted != nullptr && !ptr_promoted->is_xmm) {
+                base = ptr_promoted->reg;
+                base_ready = true;
+              } else if (ptr_promoted == nullptr) {
+                base = asmjit::x86::r10;
+                a.mov(base, asmjit::x86::qword_ptr(abi.fp, -ins.var0() * static_cast<std::int32_t>(kDwordSize)));
+                base_ready = true;
+              }
+              if (base_ready) {
+                emitter.EmitMemoryThroughRegister(mem_op, mem.var0(), base);
+                if (ValueRegisterLiveAt(value_register_liveness, after_pop + mem_size, length))
+                  a.mov(reg::kValueRegister, base);
+                block.emitted = true;
+                count_translated(ins.opcode());
+                count_translated(pop.opcode());
+                count_translated(mem_op);
+                pc = static_cast<std::uint32_t>(after_pop + mem_size);
+                continue;
+              }
+            }
+          }
+        }
+
+        if ((ins.opcode() == AngelScript::asBC_PshVPtr || ins.opcode() == AngelScript::asBC_PSF ||
+             ins.opcode() == AngelScript::asBC_PshRPtr) &&
+            next < length && find_block(next) == nullptr) {
+          const Instruction pop(blob + next);
+          if (pop.opcode() == AngelScript::asBC_PopRPtr && pop.size() != 0) {
+            if (ins.opcode() == AngelScript::asBC_PshVPtr) {
+              const PromotedVar* promoted = nullptr;
+              for (std::size_t pi = 0; pi < abi.promoted_count; ++pi) {
+                if (abi.promoted[pi].var == ins.var0()) {
+                  promoted = &abi.promoted[pi];
+                  break;
+                }
+              }
+              if (promoted != nullptr && !promoted->is_xmm)
+                a.mov(reg::kValueRegister, promoted->reg);
+              else if (promoted != nullptr)
+                a.movq(reg::kValueRegister, promoted->vec);
+              else
+                a.mov(reg::kValueRegister,
+                      asmjit::x86::qword_ptr(abi.fp, -ins.var0() * static_cast<std::int32_t>(kDwordSize)));
+            } else if (ins.opcode() == AngelScript::asBC_PSF) {
+              a.lea(reg::kValueRegister,
+                    asmjit::x86::ptr(reg::kFramePointer, -ins.var0() * static_cast<std::int32_t>(kDwordSize)));
+            }
+            block.emitted = true;
+            count_translated(ins.opcode());
+            count_translated(pop.opcode());
+            pc = static_cast<std::uint32_t>(next + pop.size());
+            continue;
+          }
+        }
+
         asmjit::Label fault;
         const auto outcome = emitter.Emit(ins, &fault);
 
@@ -3563,7 +4980,8 @@ namespace base::asjit {
           // instruction after it that the emitter *does* have a case for is never handed to the
           // emitter at all - translation of this block has already stopped. The two are both missing
           // from the translated count and mean different things, and this is what tells them apart.
-          ++result.opcodes_unimplemented[static_cast<std::uint8_t>(ins.opcode())];
+          if (current_variant == 0)
+            ++result.opcodes_unimplemented[static_cast<std::uint8_t>(ins.opcode())];
           emit_exit(pc);
           terminated = true;
           break;
@@ -3720,6 +5138,30 @@ namespace base::asjit {
       a.jmp(stub.resume);
     }
 
+    for (const auto& stub : call_ptr_fast_stubs) {
+      a.bind(stub.fast_handback);
+      a.add(asmjit::x86::rsp, 96);
+      a.jmp(stub.handback);
+
+      const asmjit::Label handback_interpreter = a.new_label();
+      const asmjit::Label callee_current = a.new_label();
+      a.bind(stub.slow);
+      publish_registers(stub.pc);
+      a.mov(asmjit::x86::rcx, reg::kRegs);
+      a.mov(asmjit::x86::edx, asmjit::Imm(stub.frame_offset));
+      call_native(reinterpret_cast<std::uintptr_t>(&runtime::EnterFunctionPointer));
+      a.cmp(asmjit::x86::al, static_cast<std::int32_t>(2));
+      a.je(stub.resume);
+      a.test(asmjit::x86::al, asmjit::x86::al);
+      a.je(handback_interpreter);
+      a.jmp(callee_current);
+      a.bind(handback_interpreter);
+      emit_exit(stub.pc);
+      a.bind(callee_current);
+      flush_promoted();
+      emit_epilogue();
+    }
+
     for (const auto& stub : engine_check_stubs) {
       const asmjit::Label check_status = a.new_label();
       a.bind(stub.slow);
@@ -3742,6 +5184,24 @@ namespace base::asjit {
       a.bind(label);
       flush_promoted();
       emit_epilogue();
+    }
+
+    for (const auto& [label, stub_pc] : fast_bail_stubs) {
+      a.bind(label);
+      emit_exit(stub_pc);
+    }
+
+    } // end variant loop
+
+    for (auto& block : blocks) {
+      if (!block.emitted)
+        continue;
+      if (block.first_jit_entry == kNoJitEntry && block.extra_jit_entries.empty())
+        continue;
+      a.bind(block.dispatch);
+      a.cmp(asmjit::x86::byte_ptr(reg::kRegs, static_cast<std::int32_t>(kOffDoProcessSuspend)), 0);
+      a.jne(block.label);
+      a.jmp(block.label_fast);
     }
 
     // Exits that hand back mid-function publish promoted locals first. A return jumps straight to
@@ -3801,7 +5261,7 @@ namespace base::asjit {
         // The VM re-reads the pointer argument every time it reaches this instruction, so the address
         // has to be the relocated one, not the pre-relocation offset. `add` has already moved the
         // code to its final address by this point, which is why this runs after it and not before.
-        const auto target = reinterpret_cast<std::uintptr_t>(entry) + code.label_offset_from_base(block.label);
+        const auto target = reinterpret_cast<std::uintptr_t>(entry) + code.label_offset_from_base(block.dispatch);
         PointerArgument(const_cast<ByteCode*>(blob) + jit_entry) = static_cast<AngelScript::asPWORD>(target);
         ++result.entries_published;
       };

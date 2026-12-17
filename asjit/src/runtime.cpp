@@ -278,6 +278,22 @@ namespace base::asjit::runtime {
       static_cast<AngelScript::asIScriptObject*>(object)->Release();
   }
 
+  void ReleaseSimpleScriptObject(void* object, const void* type) noexcept {
+    auto* base = static_cast<std::byte*>(object);
+    auto* flags = reinterpret_cast<unsigned char*>(base + kOffScriptObjectFlags);
+    *flags = static_cast<unsigned char>(*flags & ~kScriptObjectGcFlag);
+    base[kOffScriptObjectIsDestructCalled] = static_cast<std::byte>(1);
+    auto* ref_count = reinterpret_cast<int*>(base + kOffScriptObjectRefCount);
+    std::atomic_ref<int>(*ref_count).fetch_sub(1);
+    *flags = static_cast<unsigned char>(*flags | kScriptObjectHasReachedZero);
+    const_cast<AngelScript::asCObjectType*>(static_cast<const AngelScript::asCObjectType*>(type))->Release();
+#ifdef WIP_16BYTE_ALIGN
+    AngelScript::userFreeAligned(object);
+#else
+    AngelScript::userFree(object);
+#endif
+  }
+
   void AssignScriptHandle(void** destination, void* source) noexcept {
     if (*destination != nullptr && !TryFastReleaseScriptObject(*destination))
       static_cast<AngelScript::asIScriptObject*>(*destination)->Release();
@@ -405,7 +421,49 @@ namespace base::asjit::runtime {
     // because the call below records it as this frame's resume point.
     regs->programPointer += 2 + AS_PTR_SIZE;
 
-    context->CallScriptFunction(constructor);
+    // Fast frame setup mirroring CallScriptFunction + PrepareScriptFunction for the common case: the
+    // call stack grows within its existing capacity, the current stack block has room, and no line
+    // callback/suspend processing is due. Everything else falls back to the engine routine.
+    bool frame_ready = false;
+    if (constructor->funcType == AngelScript::asFUNC_SCRIPT && constructor->scriptData != nullptr &&
+        !context->m_regs.doProcessSuspend) {
+      const asUINT old_length = context->m_callStack.GetLength();
+      auto* const stack_blocks = context->m_stackBlocks.AddressOf();
+      if (stack_blocks != nullptr && old_length < context->m_callStack.GetCapacity()) {
+        asDWORD* const old_stack_pointer = context->m_regs.stackPointer;
+        const asUINT need_size = constructor->scriptData->stackNeeded;
+        if (old_stack_pointer - (need_size + RESERVE_STACK) >= stack_blocks[context->m_stackIndex]) {
+          asPWORD frame[5] = {
+              reinterpret_cast<asPWORD>(context->m_regs.stackFramePointer),
+              reinterpret_cast<asPWORD>(context->m_currentFunction),
+              reinterpret_cast<asPWORD>(context->m_regs.programPointer),
+              reinterpret_cast<asPWORD>(context->m_regs.stackPointer),
+              static_cast<asPWORD>(context->m_stackIndex),
+          };
+          auto* const target = context->m_callStack.AddressOf() + old_length;
+          for (int i = 0; i < 5; ++i)
+            target[i] = frame[i];
+          context->m_callStack.SetLengthNoAllocate(old_length + CALLSTACK_FRAME_SIZE);
+
+          context->m_currentFunction = constructor;
+          context->m_regs.programPointer = constructor->scriptData->byteCode.AddressOf();
+          context->m_regs.stackFramePointer = context->m_regs.stackPointer;
+
+          const auto& variables = constructor->scriptData->variables;
+          for (AngelScript::asUINT n = variables.GetLength(); n-- > 0;) {
+            const auto* var = variables[n];
+            if (var->stackOffset <= 0)
+              continue;
+            if (var->onHeap && (var->type.IsObject() || var->type.IsFuncdef()))
+              *reinterpret_cast<asPWORD*>(&context->m_regs.stackFramePointer[-var->stackOffset]) = 0;
+          }
+          context->m_regs.stackPointer -= constructor->scriptData->variableSpace;
+          frame_ready = true;
+        }
+      }
+    }
+    if (!frame_ready)
+      context->CallScriptFunction(constructor);
     return RunCompiledCallee(regs, constructor);
   }
 
