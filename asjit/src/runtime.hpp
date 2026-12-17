@@ -6,6 +6,7 @@
 
 #include <angelscript.h>
 
+#include <cstddef>
 #include <cstdint>
 
 // The parts of the VM the emitted code calls back into.
@@ -22,6 +23,23 @@
 // arithmetic between them - compiles to one block per statement instead of one per native.
 namespace base::asjit::runtime {
 
+  // Pre-marshalled host-call buffer for the direct CALLSYS path. The JIT fills it in host-slot order
+  // and the guarded helper hands it to the engine's CallX64 inside a try/catch.
+  struct NativeCallArgs {
+    static constexpr std::size_t kMaxSlots = 24;
+    alignas(16) std::uint64_t all[kMaxSlots]{};
+    alignas(16) std::uint64_t floats[4]{};
+    std::int32_t param_size_bytes = 0; // host slot count * 8
+    std::int32_t return_kind = 0;      // 0 = rax, 1 = float in xmm0, 2 = double in xmm0
+    std::int32_t fast_int_args = 0;    // 1 = all arguments integer/pointer, <= 4 slots
+  };
+
+  // Calls a host function from a NativeCallArgs buffer. C++ exceptions thrown by the native are
+  // converted to script exceptions through asCContext::HandleAppException, exactly as
+  // CallSystemFunction wraps CallSystemFunctionNative.
+  [[nodiscard]] std::uint64_t CallNativeGuard(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                              const NativeCallArgs* args) noexcept;
+
   // Runs one registered system function - the call a `asBC_CALLSYS` names by id - against the context
   // the register block belongs to.
   //
@@ -36,6 +54,10 @@ namespace base::asjit::runtime {
   // one piece of the interpreter's handler that is reproduced rather than reused - it is one
   // addition, and it is the caller's because only the caller knows where the next instruction is.
   void InvokeSystemFunction(AngelScript::asSVMRegisters* regs, int function_id) noexcept;
+
+  // Zeroes the heap-backed object variables of the function currently installed in the context.
+  // This is PrepareScriptFunction's variable-clearing loop, called only when the callee has variables.
+  void ClearHeapVariables(AngelScript::asSVMRegisters* regs) noexcept;
 
   // Releases the reference an object variable holds. This is the body of `asBC_FREE`, which the
   // interpreter writes out as a call to `asIScriptEngine::ReleaseScriptObject` and nothing else.

@@ -6,131 +6,126 @@
 
 #include "bytecode.hpp"
 
-// The engine's own entry point for calling a registered function, declared rather than reached
-// through a header - the same arrangement, for the same reason, as the `as_powi` block at the top of
-// emitter.cpp, and that comment is the long version. In short: `as_callfunc.h` is an internal header,
-// including it would make this component depend on the SDK's source tree rather than on its published
-// interface, and the symbol is one this target already links. Nothing here names a private member or
-// reads a private layout - the declaration is the whole dependency, and if a future AngelScript
-// changes the signature the link fails and says so, which is the failure mode a declaration that
-// cannot be checked against a published header should have.
-//
-// `asCContext` is named here rather than included. The one conversion needed - from the
-// `asIScriptContext*` the register block publishes - is a pointer identity: `asCContext` derives from
-// `asIScriptContext` directly, which is the only way the engine has ever published a context, so
-// nothing can sit between the two addresses.
-//
-// The two entry points below are internal to the engine: `CallSystemFunction` is a free function in
-// the engine's source tree, and `CallScriptFunction` is a member of `asCContext`, a class the SDK
-// publishes only in its *internal* headers. Neither is part of `asIScriptContext`, which is what the
-// engine hands out, so there is no way to reach them through the published interface - and a JIT that
-// could not reach the VM's own call and dispatch routines could not do its job at all.
-//
-// So the class is declared here with the one member this component calls, rather than by including
-// `as_context.h` and taking a build dependency on the SDK's source tree. The things that make that
-// safe are worth stating, because a class declaration that disagrees with the real one reads like a
-// mistake: nothing here ever names a data member, takes the size of the class, constructs one, or
-// calls anything through it that is virtual - the single use is a direct call with the pointer in the
-// first argument register, and a class's member functions are not laid out in it. The real definition
-// is in the header the library was built from; if this one stops matching it, the mangled name stops
-// matching the exported symbol and the link fails, which is the loud failure a declaration that cannot
-// be checked against a published header should have.
-namespace AngelScript {
-  class asCScriptFunction;
-  class asCObjectType;
-  class asCScriptObject;
 
-  class asCContext {
-  public:
-    void CallScriptFunction(asCScriptFunction* func);
-    void CallInterfaceMethod(asCScriptFunction* func);
+// The engine's internal headers: the JIT reads the context's call stack and function layout directly.
+// They are PRIVATE to this target via vendor/angelscript.cmake.
+#include <as_config.h>
+#include <as_callfunc.h>
+#include <as_context.h>
+#include <as_objecttype.h>
+#include <as_scriptengine.h>
+#include <as_scriptfunction.h>
+#include <as_scriptobject.h>
 
-    // The two halves of `asBC_RET`, both reached the way the two above are, and both out of line.
-    //
-    // `PopCallState` is the engine's own frame pop - five loads, five stores, and the length - and it
-    // is exactly what the interpreter's return handler calls.
-    //
-    // `GetCallStateRegisters` is the predicate in front of it, and it is where this class stops being
-    // a formality. It is `virtual` in the class the engine publishes - `asIScriptContext` declares it
-    // so - and the keyword is not decoration: **it is in the mangled name.** Declaring it without
-    // `virtual` here produced a symbol MSVC mangles `...@@QEAAH...` where the library exports
-    // `...@@UEAAH...`, and the link failed rather than resolving to the same function. That is worth
-    // recording because the opposite is a common belief and this is the cheap way to find out: the
-    // declaration is one line and the linker is the one that answers.
-    //
-    // So the declaration keeps the keyword, and the *call* is what is made direct, by qualifying it -
-    // `context->asCContext::GetCallStateRegisters(...)`, which C++ defines as a non-virtual call even
-    // where the function is virtual. What that removes is the vtable load and the indirect branch;
-    // what it leaves is the body, which serialises two stack pointers on every return. Nothing here
-    // would read the vtable slot a shadow class invented, which matters because a mismatch would be a
-    // call to whatever the real class keeps at that index.
-    //
-    // The one property the direct call actually rests on is that there is nothing to override it:
-    // the SDK declares `class asCContext : public asIScriptContext` and nothing in the source tree or
-    // the add-ons derives from either, so a call that skips the vtable cannot miss an override. It is
-    // a checkable claim - one grep - and it is the claim that makes this a declaration rather than a
-    // hazard.
-    virtual int GetCallStateRegisters(asUINT stackLevel, asDWORD* stackFramePointer,
-                                      asIScriptFunction** currentFunction, asDWORD* programPointer,
-                                      asDWORD* stackPointer, asDWORD* stackIndex);
-    virtual asIScriptFunction* GetFunction(asUINT stackLevel);
-    void PopCallState();
-  };
+#include "script_object_layout.hpp"
 
-  // The one member of a function object this component needs, declared for the same reason the context
-  // members above are: it is out of line, so the declaration is the whole dependency and a change to it
-  // fails the link rather than reading the wrong offset. `asBC_ALLOC`'s script-object branch uses it to
-  // reach the slot the caller reserved for the new object's address - the engine's own computation of
-  // where that slot is, rather than a second one derived from the signature here.
-  class asCScriptFunction : public asIScriptFunction {
-  public:
-    int GetSpaceNeededForArguments();
-    asJITFunction GetJITFunction() const;
-  };
+#include <atomic>
+#include <bit>
+#include <cstdint>
 
-  // The engine's own function table lookup, declared for the same reason as the context member above
-  // and with one property that matters as much as its signature: it is *not* virtual. `asIScriptEngine`
-  // publishes `GetFunctionById`, which is virtual and whose body is this function, so naming it here
-  // converts an indirect call on the hot path into a direct one. The body is a bounds check and a load
-  // from the array the interpreter indexes, so what this returns is what the interpreter would have
-  // used, read at the same moment - which is the point: the id is re-resolved on every call rather than
-  // cached, because ids are recycled when a module is discarded.
-  class asCScriptEngine {
-  public:
-    asCScriptFunction* GetScriptFunction(int func_id) const;
-
-    // The two halves of object construction, which the engine keeps together and this component has no
-    // business reimplementing: `CallAlloc` is the allocator the engine was configured with, and the
-    // placement constructor below is the one every script object goes through. Both are out of line.
-    //
-    // They are reached through a declaration rather than through `asIScriptEngine` because neither is
-    // on the published interface - `CallAlloc` takes an `asCObjectType*`, a type the SDK does not hand
-    // out. What that costs is the same thing every declaration in this block costs: nothing here names
-    // a data member or takes a size, so a signature that changes fails the link.
-    void* CallAlloc(const asCObjectType* obj_type) const;
-
-    // The other half of the same pair, and the reason it is here rather than reached through
-    // `asIScriptEngine`: an object allocated by `asBC_ALLOC` is one the application's allocator owns,
-    // and freeing it with `delete` or `free` would be the wrong allocator. `ReleaseScriptObject`
-    // reaches this for a value type whose memory has to go back, but only after running a destructor,
-    // and the branch that uses it here is the one where the constructor never completed - there is
-    // nothing to destruct, only memory to hand back.
-    void CallFree(void* obj) const;
-  };
-
-  // The placement constructor for a script object: writes the object type into the memory `CallAlloc`
-  // returned and initialises the reference count. The interpreter calls it between the two steps above,
-  // and it is a free function in the engine's source tree rather than a member of anything.
-  //
-  // `asCScriptObject` is named only to form the call. It is never constructed, sized or dereferenced
-  // here - the pointer that goes in is the allocator's own return value, and what comes back out is a
-  // pointer the script's constructor fills in.
-  void ScriptObject_Construct(asCObjectType* obj_type, asCScriptObject* self);
-
-  int CallSystemFunction(int id, asCContext* context);
-} // namespace AngelScript
+// The engine's x64 MSVC call assembly helpers (defined in as_callfunc_x64_msvc_asm.asm).
+extern "C" {
+  AngelScript::asDWORD GetReturnedFloat();
+  AngelScript::asQWORD GetReturnedDouble();
+}
 
 namespace base::asjit::runtime {
+
+  namespace {
+    // The common case of asCScriptObject::Release: another reference still exists. The destruction
+    // and weak-reference paths stay in the engine through the full virtual call.
+    [[nodiscard]] bool TryFastReleaseScriptObject(void* object) noexcept {
+      auto* base = static_cast<std::byte*>(object);
+      auto* ref_count = reinterpret_cast<int*>(base + kOffScriptObjectRefCount);
+      if (std::atomic_ref<int>(*ref_count).load() <= 1)
+        return false;
+      base[kOffScriptObjectFlags] &= static_cast<std::byte>(~kScriptObjectGcFlag);
+      std::atomic_ref<int>(*ref_count).fetch_sub(1);
+      return true;
+    }
+
+    [[nodiscard]] bool TryFastAddRefScriptObject(void* object) noexcept {
+      auto* base = static_cast<std::byte*>(object);
+      auto& flags = *reinterpret_cast<unsigned char*>(base + kOffScriptObjectFlags);
+      if ((flags & kScriptObjectHasReachedZero) != 0)
+        return false;
+      flags &= static_cast<unsigned char>(~kScriptObjectGcFlag);
+      auto* ref_count = reinterpret_cast<int*>(base + kOffScriptObjectRefCount);
+      std::atomic_ref<int>(*ref_count).fetch_add(1);
+      return true;
+    }
+  } // namespace
+
+  // Defined in native_call_wrapper.cpp. A separate translation unit keeps /EHsc's non-throwing
+  // assumption for extern "C" CallX64 from propagating to this caller's catch frame.
+  AngelScript::asQWORD CallX64OnBehalf(const AngelScript::asQWORD* args,
+                                       const AngelScript::asQWORD* float_args, int param_size,
+                                       AngelScript::asQWORD func);
+
+  namespace {
+    template <typename R>
+    R CallIntegerArgs(std::uintptr_t func, int slots, const std::uint64_t* values) {
+      switch (slots) {
+      case 0:
+        return reinterpret_cast<R (*)()>(func)();
+      case 1:
+        return reinterpret_cast<R (*)(std::uint64_t)>(func)(values[0]);
+      case 2:
+        return reinterpret_cast<R (*)(std::uint64_t, std::uint64_t)>(func)(values[0], values[1]);
+      case 3:
+        return reinterpret_cast<R (*)(std::uint64_t, std::uint64_t, std::uint64_t)>(func)(
+            values[0], values[1], values[2]);
+      case 4:
+        return reinterpret_cast<R (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)>(
+            func)(values[0], values[1], values[2], values[3]);
+      default:
+        return R{};
+      }
+    }
+  } // namespace
+
+  std::uint64_t CallNativeGuard(AngelScript::asSVMRegisters* regs, std::uintptr_t func,
+                                const NativeCallArgs* args) noexcept {
+    auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
+    try {
+      if (args->fast_int_args != 0) {
+        const int slots = args->param_size_bytes / 8;
+        if (args->return_kind == 1)
+          return std::bit_cast<std::uint32_t>(CallIntegerArgs<float>(func, slots, args->all));
+        if (args->return_kind == 2)
+          return std::bit_cast<std::uint64_t>(CallIntegerArgs<double>(func, slots, args->all));
+        return CallIntegerArgs<std::uint64_t>(func, slots, args->all);
+      }
+      auto ret = static_cast<std::uint64_t>(CallX64OnBehalf(
+          reinterpret_cast<const AngelScript::asQWORD*>(args->all),
+          reinterpret_cast<const AngelScript::asQWORD*>(args->floats), args->param_size_bytes,
+          static_cast<AngelScript::asQWORD>(func)));
+      if (args->return_kind == 1)
+        ret = static_cast<AngelScript::asDWORD>(GetReturnedFloat());
+      else if (args->return_kind == 2)
+        ret = static_cast<std::uint64_t>(GetReturnedDouble());
+      return ret;
+    } catch (...) {
+      context->HandleAppException();
+      return 0;
+    }
+  }
+
+  void ClearHeapVariables(AngelScript::asSVMRegisters* regs) noexcept {
+    auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
+    auto* function = context->m_currentFunction;
+    if (function == nullptr || function->scriptData == nullptr)
+      return;
+    asDWORD* fp = context->m_regs.stackFramePointer;
+    const auto& variables = function->scriptData->variables;
+    for (AngelScript::asUINT n = variables.GetLength(); n-- > 0;) {
+      auto* var = variables[n];
+      if (var->stackOffset <= 0)
+        continue;
+      if (var->onHeap && (var->type.IsObject() || var->type.IsFuncdef()))
+        *reinterpret_cast<asPWORD*>(&fp[-var->stackOffset]) = 0;
+    }
+  }
 
   void InvokeSystemFunction(AngelScript::asSVMRegisters* regs, int function_id) noexcept {
     auto* context = reinterpret_cast<AngelScript::asCContext*>(regs->ctx);
@@ -150,7 +145,7 @@ namespace base::asjit::runtime {
     // Calling it directly skips the engine lookup and generic thunk on the hot handle path.
     if ((type_info->GetFlags() & AngelScript::asOBJ_SCRIPT_OBJECT) != 0 &&
         (type_info->GetFlags() & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
-      if (object != nullptr)
+      if (object != nullptr && !TryFastReleaseScriptObject(object))
         static_cast<AngelScript::asIScriptObject*>(object)->Release();
       return;
     }
@@ -217,9 +212,14 @@ namespace base::asjit::runtime {
       if (jit_arg == 0)
         return false;
 
+      const auto depth = context->m_callStack.GetLength();
       ++direct_call_depth;
       jit(regs, jit_arg);
       --direct_call_depth;
+
+      // A translated RET popped this frame and restored the caller's state; the caller can continue.
+      if (context->m_callStack.GetLength() < depth)
+        return context->m_status == AngelScript::asEXECUTION_ACTIVE;
 
       // If the callee handed off to the interpreter (suspend, exception, unsupported instruction) the
       // VM owns the rest. Only a stop on a RET can be completed here.
@@ -274,14 +274,14 @@ namespace base::asjit::runtime {
   }
 
   void ReleaseScriptHandle(void* object) noexcept {
-    if (object != nullptr)
+    if (object != nullptr && !TryFastReleaseScriptObject(object))
       static_cast<AngelScript::asIScriptObject*>(object)->Release();
   }
 
   void AssignScriptHandle(void** destination, void* source) noexcept {
-    if (*destination != nullptr)
+    if (*destination != nullptr && !TryFastReleaseScriptObject(*destination))
       static_cast<AngelScript::asIScriptObject*>(*destination)->Release();
-    if (source != nullptr)
+    if (source != nullptr && !TryFastAddRefScriptObject(source))
       static_cast<AngelScript::asIScriptObject*>(source)->AddRef();
     *destination = source;
   }
@@ -292,11 +292,7 @@ namespace base::asjit::runtime {
 
     if ((type_info->GetFlags() & AngelScript::asOBJ_SCRIPT_OBJECT) != 0 &&
         (type_info->GetFlags() & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
-      if (*destination != nullptr)
-        static_cast<AngelScript::asIScriptObject*>(*destination)->Release();
-      if (source != nullptr)
-        static_cast<AngelScript::asIScriptObject*>(source)->AddRef();
-      *destination = source;
+      AssignScriptHandle(destination, source);
       return;
     }
 
@@ -354,10 +350,12 @@ namespace base::asjit::runtime {
         // null wherever a cast can be reached, so clearing it here would be a store the interpreter
         // does not make. Matching that is the point - a translation that tidied it up would be
         // changing an observable the interpreter leaves alone.
-        if ((from->GetFlags() & AngelScript::asOBJ_SCRIPT_OBJECT) != 0)
-          object->AddRef();
-        else
+        if ((from->GetFlags() & AngelScript::asOBJ_SCRIPT_OBJECT) != 0) {
+          if (!TryFastAddRefScriptObject(object))
+            object->AddRef();
+        } else {
           script_engine->AddRefScriptObject(object, from);
+        }
       }
     }
 

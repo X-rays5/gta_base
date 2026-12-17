@@ -151,3 +151,11 @@ target_link_libraries(${PROJECT_NAME}
         PUBLIC
         angelscript_add_ons
 )
+
+# The engine's internal headers, private to the JIT: it reads asCContext's call stack and
+# asCScriptFunction's system-call interface to emit calls directly and translate returns inline.
+# SYSTEM keeps the SDK's own warnings from tripping asjit's /WX.
+target_include_directories(${PROJECT_NAME}
+        SYSTEM PRIVATE
+        ${Angelscript_SOURCE_DIR}/sdk/angelscript/source
+)

@@ -70,8 +70,8 @@ namespace base::asjit::support {
     // suite is run under it for one reason: a translation that only exists behind a flag is a
     // translation nothing has verified, and the claim being made about those two is not "they were
     // never written" but "they were written, measured and turned off".
-    bool translate_returns = false;
-    bool translate_object_method_calls = false;
+    bool translate_returns = true;
+    bool translate_object_method_calls = true;
   };
 
   // A fresh engine with the output bindings registered and errors routed to Errors().

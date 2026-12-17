@@ -434,6 +434,75 @@ namespace base::asjit::test {
     }
   }
 
+  TEST(JitCompiler, ACppExceptionFromANativeIsConvertedLikeTheInterpreter) {
+    const std::string source = R"AS(
+      void main() {
+        show(1);
+        ThrowCpp();
+        show(2);
+      }
+    )AS";
+
+    const auto interpreted = RunScriptWithConfig(source, EngineConfig{.use_jit = false});
+    const auto compiled = RunScriptWithConfig(source, EngineConfig{.use_jit = true});
+    ASSERT_TRUE(interpreted.built) << interpreted.errors;
+    ASSERT_TRUE(compiled.built) << compiled.errors;
+    ASSERT_TRUE(interpreted.entry_found);
+    ASSERT_TRUE(compiled.entry_found);
+    ASSERT_TRUE(compiled.entry_has_jit) << "the script was not compiled, so this proves nothing";
+
+    EXPECT_EQ(interpreted.execution_result, AngelScript::asEXECUTION_EXCEPTION);
+    EXPECT_EQ(compiled.execution_result, AngelScript::asEXECUTION_EXCEPTION);
+    EXPECT_EQ(compiled.exception_string, interpreted.exception_string);
+    EXPECT_EQ(compiled.output, interpreted.output);
+    EXPECT_EQ(compiled.output, "1\n");
+
+    // The call with floating-point arguments takes the CallX64 marshalling path; its unwinding
+    // must reach the guard's catch as well.
+    const std::string float_source = R"AS(
+      void main() {
+        show(1);
+        ThrowCppFloat(1.5f, 2.5);
+        show(2);
+      }
+    )AS";
+    const auto float_interpreted = RunScriptWithConfig(float_source, EngineConfig{.use_jit = false});
+    const auto float_compiled = RunScriptWithConfig(float_source, EngineConfig{.use_jit = true});
+    ASSERT_TRUE(float_interpreted.built) << float_interpreted.errors;
+    ASSERT_TRUE(float_compiled.built) << float_compiled.errors;
+    ASSERT_TRUE(float_compiled.entry_has_jit) << "the script was not compiled, so this proves nothing";
+    EXPECT_EQ(float_interpreted.execution_result, AngelScript::asEXECUTION_EXCEPTION);
+    EXPECT_EQ(float_compiled.execution_result, AngelScript::asEXECUTION_EXCEPTION);
+    EXPECT_EQ(float_compiled.exception_string, float_interpreted.exception_string);
+    EXPECT_EQ(float_compiled.output, float_interpreted.output);
+    EXPECT_EQ(float_compiled.output, "1\n");
+  }
+
+  TEST(JitCompiler, ANativeSuspendStopsAtTheCallLikeTheInterpreter) {
+    // A native calling asIScriptContext::Suspend must suspend at the call rather than running on to
+    // the next statement.
+    const std::string source = R"AS(
+      void main() {
+        show(1);
+        SuspendHere();
+        show(2);
+      }
+    )AS";
+
+    const auto interpreted = RunScriptWithConfig(source, EngineConfig{.use_jit = false});
+    const auto compiled = RunScriptWithConfig(source, EngineConfig{.use_jit = true});
+    ASSERT_TRUE(interpreted.built) << interpreted.errors;
+    ASSERT_TRUE(compiled.built) << compiled.errors;
+    ASSERT_TRUE(interpreted.entry_found);
+    ASSERT_TRUE(compiled.entry_found);
+    ASSERT_TRUE(compiled.entry_has_jit) << "the script was not compiled, so this proves nothing";
+
+    EXPECT_EQ(interpreted.execution_result, AngelScript::asEXECUTION_SUSPENDED);
+    EXPECT_EQ(compiled.execution_result, AngelScript::asEXECUTION_SUSPENDED);
+    EXPECT_EQ(compiled.output, interpreted.output);
+    EXPECT_EQ(compiled.output, "1\n");
+  }
+
   TEST(JitCompiler, CompilesEnoughToBeWorthAttaching) {
     // Everything else here checks that the compiled path is *correct*. None of it would fail if the
     // compiler produced nothing but immediate exits, because a function that hands straight back to
@@ -578,14 +647,17 @@ namespace base::asjit::test {
         show(a.length());
 
         // Indexing the array, which is `asBC_Thiscall1` - `int &opIndex(uint)` is exactly the shape
-        // the compiler turns into it - and the emitter has no case for it, so this is where the block
-        // ends.
+        // the compiler turns into it. This is translated by default now; the function's RET below is
+        // the instruction still refused by default.
         int first = a[0];
         show(first);
       }
     )AS";
 
-    const auto compiled = RunScript(source, true);
+    // RET is the refusal subject now that both Thiscall1 and RET are translated by default; the
+    // option is turned off here explicitly so the separation of gap from unreached code still has a
+    // refusal to observe.
+    const auto compiled = RunScriptWithConfig(source, EngineConfig{.use_jit = true, .translate_returns = false});
     ASSERT_TRUE(compiled.built) << compiled.errors;
     ASSERT_TRUE(compiled.entry_has_jit) << "the script was not compiled, so this proves nothing";
 
@@ -602,20 +674,19 @@ namespace base::asjit::test {
       EXPECT_EQ(compiled.Unimplemented(opcode), 0u) << AngelScript::asBCInfo[opcode].name;
     }
 
-    // A gap: the emitter was asked for the array index and had no case for it, which is why the block
-    // ends there. `Unimplemented` is the counter that says so; `Walked - Translated` would count this
-    // one, but it would also count everything in the third group below.
-    //
-    // The equality on `Translated` is what says the refusal is still the default, and it is not a
-    // formality: this is the assertion the fifth move of the subject is about - the instruction was
-    // translated, measured, and turned back off - and a future default that changed would have to
-    // change this line as well as the paragraph above. It is asserted on `RunScript`, which attaches
-    // with no options, so what it pins is the configuration the menu runs.
+    // A gap: the emitter was asked for the return and refused it, which is why the block ends there.
+    // `Unimplemented` is the counter that says so; `Walked - Translated` would count this one, but it
+    // would also count everything in the third group below. The array index above is translated now,
+    // so it belongs to the ordinary group rather than to this one.
     ASSERT_GT(compiled.Walked(AngelScript::asBC_Thiscall1), 0u)
         << "the script did not compile to an indexed array read, so this test proves nothing";
-    EXPECT_EQ(compiled.Translated(AngelScript::asBC_Thiscall1), 0u);
-    EXPECT_GT(compiled.Unimplemented(AngelScript::asBC_Thiscall1), 0u)
-        << "the array index was neither translated nor reported as refused";
+    EXPECT_GT(compiled.Translated(AngelScript::asBC_Thiscall1), 0u);
+    EXPECT_EQ(compiled.Unimplemented(AngelScript::asBC_Thiscall1), 0u);
+    ASSERT_GT(compiled.Walked(AngelScript::asBC_RET), 0u)
+        << "the script did not compile to a return, so this test proves nothing";
+    EXPECT_EQ(compiled.Translated(AngelScript::asBC_RET), 0u);
+    EXPECT_GT(compiled.Unimplemented(AngelScript::asBC_RET), 0u)
+        << "the return was neither translated nor reported as refused";
 
     // Not a gap: an instruction that is in the bytecode and that the emitter has a case for, sitting
     // past the point where translation of its block stopped. It is walked, it is never offered to the

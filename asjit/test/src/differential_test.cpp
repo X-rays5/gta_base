@@ -2132,16 +2132,19 @@ namespace base::asjit::test {
     )AS");
     ExpectJitMatchesInterpreter(script, "returns");
 
-    // And the refusal, asserted so that removing it - or restoring the translation - cannot happen
-    // without this test changing. `Unimplemented` rather than `Walked - Translated` for the reason its
-    // own comment gives: only the first distinguishes a gap in the translator from an occurrence the
-    // translator was never handed.
-    const auto compiled = RunScriptWithConfig(script, EngineConfig{.use_jit = true});
+    // The options still toggle the translation, so the refusal is exercised with the option off and
+    // the default (on) translates it. `Unimplemented` rather than `Walked - Translated` for the reason
+    // its own comment gives: only the first distinguishes a gap from an instruction not handed over.
+    const auto compiled = RunScriptWithConfig(script, EngineConfig{.use_jit = true, .translate_returns = false});
     ASSERT_GT(compiled.Walked(AngelScript::asBC_RET), 0u)
         << "the script did not compile to a function that returns, so this test proves nothing";
     EXPECT_EQ(compiled.Translated(AngelScript::asBC_RET), 0u);
     EXPECT_GT(compiled.Unimplemented(AngelScript::asBC_RET), 0u)
         << "the return was neither translated nor reported as refused";
+
+    const auto default_compiled = RunScriptWithConfig(script, EngineConfig{.use_jit = true});
+    EXPECT_GT(default_compiled.Translated(AngelScript::asBC_RET), 0u);
+    EXPECT_EQ(default_compiled.Unimplemented(AngelScript::asBC_RET), 0u);
 
     // The other half of the claim, and the half the paragraphs above would be worth nothing without.
     // The same script, the same comparison, on the configuration that translates the return: the
@@ -2162,6 +2165,92 @@ namespace base::asjit::test {
         << "the option was set and the return was still handed back";
     EXPECT_EQ(with_returns.Unimplemented(AngelScript::asBC_RET), 0u)
         << "the return was translated and also reported as refused";
+  }
+
+  TEST(Differential, InlinedAndUnrolledFunctionsMatchTheInterpreter) {
+    const std::string script = Source(R"AS(
+      int Leaf(int v) { return v * 3 + 1; }
+      int Middle(int v) { return Leaf(v) - 2; }
+      int Clamp(int v, int lo, int hi) {
+        if (v < lo) return lo;
+        if (v > hi) return hi;
+        return v;
+      }
+      uint64 Mix(uint64 v) { return v ^ (v >> 32); }
+      float Scale(float v, float k) { return v * k + 0.5f; }
+      int WithCall(int n) { int s = 0; for (int i = 0; i < n; i++) s += Leaf(i); return s; }
+
+      int SumTo(int bound) {
+        int s = 0;
+        for (int i = 0; i < bound; i++) {
+          s += i * 5 - 3;
+        }
+        return s;
+      }
+
+      int ConstLoop() {
+        int s = 0;
+        for (int i = 0; i < 11; i++) {
+          s += (i * i) & 7;
+        }
+        return s;
+      }
+
+      int NearMax() {
+        int s = 0;
+        int n = 2147483647;
+        for (int i = n - 10; i < n; i++) {
+          s += i & 3;
+        }
+        return s;
+      }
+
+      int NearMin() {
+        int s = 0;
+        for (int i = -2147483648; i < -2147483645; i++) {
+          s += 1;
+        }
+        return s;
+      }
+
+      void main() {
+        show(Leaf(4));
+        show(Middle(7));
+        show(Clamp(-3, 0, 10));
+        show(Clamp(5, 0, 10));
+        show(Clamp(99, 0, 10));
+        show(int(Mix(4294967296 + 123456)));
+        show(Scale(2.0f, 3.0f));
+
+        show(SumTo(-4));
+        show(SumTo(0));
+        show(SumTo(1));
+        show(SumTo(3));
+        show(SumTo(4));
+        show(SumTo(5));
+        show(SumTo(17));
+
+        show(ConstLoop());
+        show(NearMax());
+        show(NearMin());
+        show(WithCall(21));
+      }
+    )AS");
+    ExpectJitMatchesInterpreter(script, "inlined and unrolled functions");
+    ExpectJitMatchesInterpreter(script, "inlined and unrolled functions linecb",
+                                EngineConfig{.line_callback = true});
+  }
+
+  TEST(Differential, InlinedDivisionFaultBehaviourMatchesTheInterpreter) {
+    const std::string script = Source(R"AS(
+      int Divide(int a, int b) { return a / b; }
+      void main() {
+        show(Divide(15, 3));
+        show(Divide(7, 0));
+        show(99);
+      }
+    )AS");
+    ExpectJitRaisesLikeInterpreter(script, "inlined division fault");
   }
 
   TEST(Differential, ReferenceCastAgreesWithTheInterpreter) {

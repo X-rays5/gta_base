@@ -10,7 +10,7 @@ asjit registers itself as an `asIJITCompilerV2`. The engine calls `NewFunction` 
 
 The unit of translation is the basic block: a run beginning at an `asBC_JitEntry` and ending at the first instruction that either cannot be translated or ends the block. Blocks become native code; the code between them does not. That is what makes partial coverage correct rather than merely incomplete - an instruction the translator has no case for ends the block *before* itself, and the interpreter resumes somewhere it can resume from.
 
-Bytecode is only modified once the whole function has compiled, so a failure part-way leaves the function running in the interpreter exactly as it was.
+Before translation, a length-changing whole-function bytecode pass rewrites each module function using the engine's internal headers: eligible scalar script functions are inlined at their call sites and canonical counted loops are unrolled 4x (keeping the original statement/loop `SUSPEND` points so line-callback and suspension behaviour is unchanged). The translated code is published only after the whole function compiles; a translation failure leaves the rewritten function running in the interpreter with the same observable behaviour.
 
 The prologue keeps three values in callee-saved registers:
 
@@ -22,20 +22,20 @@ The prologue keeps three values in callee-saved registers:
 
 `valueRegister`, `objectRegister` and `objectType` deliberately stay in memory: any instruction that falls back has to observe them there, so caching them natively would mean writing them back before every exit. `programPointer` is not held at all, and that is the win - inside a block the next instruction is a compile-time constant, so the interpreter's per-instruction dispatch disappears.
 
-Calls are not reimplemented. Reaching a registered native means the platform's calling convention and a per-architecture argument shuffler, which is the one part of the engine that is not portable. The translation removes the dispatch *around* the call, so a run of native code no longer ends at every call.
+Calls into registered natives for fixed signatures the Win64 ABI expresses directly are marshalled inline (`CALLSYS` and `Thiscall1`) through a guarded call that wraps the engine's `CallX64` in a C++ `try/catch`, so C++ exceptions from natives are converted exactly as `CallSystemFunction` does. Generic, variadic, object-by-value and hidden-return signatures still go through the engine's `CallSystemFunction`. Script calls and virtual method calls push their call frames inline and enter the callee's JIT entry natively, and `RET` pops the VM call stack inline.
 
-One `JitCompiler` serves the whole process. That is what lets the menu's per-script engines share one pool of executable memory instead of churning pages per script.
+One `JitCompiler` serves the whole process, so multiple engines share one pool of executable memory instead of churning pages per engine.
 
 ## Opcode coverage
 
-Of the 201 opcodes the VM's dispatch table can reach, **199 have a translation and 197 are on by default.** Every term in that sentence is counted against the engine's own `asBCInfo` table rather than asserted:
+Of the 201 opcodes the VM's dispatch table can reach, **199 have a translation and all 199 are on by default.** Every term in that sentence is counted against the engine's own `asBCInfo` table rather than asserted:
 
 - 208 `asBCInfo` records, one of which is the `asBCINFO` macro's parameter list, leaving 207.
 - 6 of those are metadata the engine consumes while finalizing a module and never dispatches - `Block`, `LABEL`, `LINE`, `ObjInfo`, `TryBlock`, `VarDecl` - leaving 201.
 - 179 are cases in `emitter.cpp`, and 20 more are reached before it in `function_compiler.cpp`, which owns control flow, the calls and the two options below.
 - The remaining 2 have no translation at all: `STR`, whose interpreter handler is `asASSERT(false)`, and `CALLBND`, which needs an `import` the menu never writes.
 
-The two that are implemented but **off by default** are `asBC_RET` and `asBC_Thiscall1`. Both were written, run against the differential suite and found to agree with the interpreter; both cost more translated than handed back to the interpreter on measurement. They sit behind `Options::translate_returns` and `Options::translate_object_method_calls`, and nothing in the menu sets either. The test suite and the benchmark run under both configurations, so what is being claimed about them is "measured and turned off", not "never written".
+All 199 translated opcodes, including `asBC_RET` and `asBC_Thiscall1`, are enabled by default. Those two sit behind `Options::translate_returns` and `Options::translate_object_method_calls` so they can still be disabled for measurement; with the internal engine headers now available, the return is popped inline and the pointer-returning method call uses direct host-call marshalling, so both are faster translated than handed back.
 
 ## Using it
 
@@ -90,12 +90,12 @@ AsmJit stays private to the library, so `asjit.hpp` includes no AsmJit header. `
 ctest --test-dir cmake-build-release -R asjit --output-on-failure
 ```
 
-103 tests in four suites, none of which need the game:
+108 tests in four suites, none of which need the game:
 
 | Suite | Tests | What it does |
 | --- | --- | --- |
-| `differential_test` | 79 | Runs the same script twice, interpreted and compiled, and compares the output |
-| `compiler_test` | 18 | Counters, entry points, options, attach/detach lifecycle, multi-engine sharing |
+| `differential_test` | 82 | Runs the same script twice, interpreted and compiled, and compares the output |
+| `compiler_test` | 20 | Counters, entry points, options, attach/detach lifecycle, multi-engine sharing, native suspend and C++ exception conversion |
 | `emitter_test` | 2 | Assembles individual instructions |
 | `fuzz_test` | 4 | Runs generated programs through the differential oracle across configurations |
 
@@ -129,7 +129,7 @@ Every workload runs twice, on identically configured engines that differ only in
 | `linecb` | A line callback, so every statement is a hand-off point. The watchdog configuration, and the worst case |
 | `intdiv` | Integer division is permitted, which makes the four integer division handlers reachable |
 | `noopt` | The bytecode optimizer is off, so the translator is handed shapes the menu's engine never emits |
-| `fullcov` | Both `Options` flags on - the two instructions handed back by default are translated instead |
+| `fullcov` | The full-coverage variant; both `Options` flags are on by default now, so it runs the same menu configuration |
 
 ```bash
 cmake --build cmake-build-release --target asjit_bench
@@ -142,11 +142,11 @@ cmake-build-release/asjit/bench/asjit_bench.exe --reps 15 --csv    # more reps, 
 
 Full results - the 82-row table, environment, per-row timings and reading notes - are in [BENCHMARKS.md](BENCHMARKS.md).
 
-The current run covered 82 rows over 63 workloads and 5 configurations, with exit status 0. Per row, the figures pool 22 timed repetitions per arm across two runs of the same binary (one 15-rep run and one 7-rep run), taking the fastest observed time for each arm. On the 63 `plain` rows the median speedup is **7.40x** and the range is **0.81x to 49.12x**; instruction coverage has a median of **93.3%** (82.9% to 97.4%); build cost is **+0.036 ms** median and **+0.095 ms** worst (median of the two per-run build deltas). Compute-heavy loops are the fast end (`cast_heavy` 49.12x, `nested_loop` 29.93x, `arith_int` 29.45x, `globals` 29.02x, `int64_arith` 28.53x, `arith_double` 28.46x, `many_locals` 26.90x, `bitwise_shift` 26.14x), call-heavy scripts sit around 1.7-2.9x, and `try_catch_throwing` is the row below parity at 0.81x. The line-callback configuration loses on all 11 rows (median 0.84x); the `fullcov` rows still justify leaving both `Options` flags off. The suite translated 197 distinct opcodes and handed over 2 (`RET`, `Thiscall1`).
+The current run covered 82 rows over 63 workloads and 5 configurations, with exit status 0, using one clean `asjit_bench --reps 5 --csv` run (fastest of 5 timed runs per arm, two warm-ups). On the 63 `plain` rows the median speedup is **6.45x** and the range is **1.13x to 53.74x**; instruction coverage has a median of **98.0%** (91.4% to 99.7%); build cost is **+0.093 ms** median and **+0.255 ms** worst. Every plain row is above parity. Compute-heavy loops are the fast end (`cast_heavy` 53.74x, `globals` 19.36x, `script_calls` 19.16x, `unoptimized` 18.03x, `int64_arith` 18.00x, `nested_loop` 17.86x, `wide_globals` 17.73x), and call-heavy rows are driven by the internal-header passes and whole-function rewrites: `native_calls` 6.45x (1.87x on the pre-header build), `tick_spawn_vehicle` 5.15x (1.31x), `string_build` 5.00x (1.52x), `string_compare` 4.79x (1.87x), `array_methods` 3.24x (1.39x), `array_index` 2.64x (1.78x), `value_objects` 7.64x (5.15x), `tick_with_state` 4.58x (2.13x), `member_access` 2.57x (2.30x), `handles` 2.10x (2.01x), `recursion` 2.09x (1.96x), and `try_catch_throwing` is no longer below parity at 1.51x (was 0.81x). The line-callback configuration now has a median of **1.30x** (range 1.03x to 2.95x; previously every row lost, median 0.84x), with every line-callback row above parity. Both `Options` flags are on by default, so the shipped configuration translates all 199 implemented opcodes; the suite reports no untranslated opcode that a row produces.
 
-The same [BENCHMARKS.md](BENCHMARKS.md) includes a side-by-side comparison against [`angelscript-tools/angelscript-jit`](https://github.com/angelscript-tools/angelscript-jit) (angelsea/MIR) on the same 63 workloads and AngelScript source: asjit is now faster on **27 of 60 comparable rows**, with a median **7.45x** versus angelsea's **6.21x**; angelsea still leads on native-call-heavy rows and some loop/float cases, while asjit wins on `cast_heavy`, `globals_compound`, `convert`, `compare_branch`, `short_circuit`, `pow_int`, `arith_float`, `arith_double` and others. Angelsea's output still diverges from the interpreter on `try_catch_throwing`, `convert_64` and `int_divide`; angelsea's eager compile cost is median 3.65 ms versus asjit's +0.036 ms.
+The same [BENCHMARKS.md](BENCHMARKS.md) includes a refreshed side-by-side comparison against [`angelscript-tools/angelscript-jit`](https://github.com/angelscript-tools/angelscript-jit) (angelsea/MIR) on the same 63 workloads and AngelScript source: asjit is faster on **24 of 60 comparable rows**, with a median **6.88x** versus angelsea's **5.81x**; angelsea still leads on native-call-heavy rows and some loop/float cases, while asjit wins on `cast_heavy`, `globals_compound`, `convert`, `script_calls`, `compare_branch`, `short_circuit`, `pow_int`, `arith_float`, `arith_double`, `many_short_ticks` and others. Angelsea's output still diverges from the interpreter on `try_catch_throwing`, `convert_64` and `int_divide`; angelsea's eager compile cost is median 3.46 ms versus asjit's +0.093 ms.
 
-The translator now caches the VM value register in a native register, promotes hot scalar frame variables and conversion temporaries into GPR and XMM registers (volatile registers first for leaf functions, then callee-saved with save/restore), promotes `this` and global-address pointers, embeds float/double constants RIP-relative, fuses comparisons into branches for integer and floating-point relations, folds constant shifts, arithmetic, bitwise ops, constant-divisor divisions/modulo and float/double immediates, uses LEA strength reduction, fuses member field accesses and global read-modify-write sequences, shares exit epilogues with flush-free returns, reserves the Win64 home area once per function, uses SIMD 16-byte moves for inline block copies and small inline zeroing, continues natively after compiled script calls and constructors, and direct-counts script-object references. An in-place post-compile bytecode pass threads jumps and removes adjacent dead stores using only the published API; no internal AngelScript headers are used. Translation reuses per-thread scratch buffers and devirtualizes compile-result hand-off to keep module build overhead low.
+The translator caches the VM value register in a native register, promotes hot scalar frame variables and conversion temporaries into GPR and XMM registers (volatile registers first for leaf functions, then callee-saved with save/restore), promotes `this` and global-address pointers, embeds float/double constants RIP-relative, fuses comparisons into branches for integer and floating-point relations, folds constant shifts, arithmetic, bitwise ops, constant-divisor divisions/modulo and float/double immediates, uses LEA strength reduction, fuses member field accesses and global read-modify-write sequences, shares exit epilogues with flush-free returns, reserves the Win64 home area once per function, uses SIMD 16-byte moves for inline block copies and small inline zeroing, and direct-counts script-object references. With the internal headers now used, it also rewrites functions before translation (inlining scalar script functions and unrolling counted loops 4x while preserving callback points), marshals fixed-signature system calls (`CALLSYS`, `Thiscall1`) directly onto the Win64 ABI through an exception-guarded helper, builds script and virtual-method call frames inline and enters callee JIT entries natively, pops `RET` frames inline, runs `SUSPEND`/line-callback/suspension logic against the context state directly, and inlines the common script-object addref/release fast path. An in-place post-compile bytecode pass threads jumps and removes adjacent dead stores. Translation reuses per-thread scratch buffers and devirtualizes compile-result hand-off to keep module build overhead low.
 
 Ratios are meaningful within one run; absolute timings are not portable across rebuilds, because linking moves the interpreter's code. See [BENCHMARKS.md](BENCHMARKS.md) for the full note.
 
@@ -156,6 +156,9 @@ Ratios are meaningful within one run; absolute timings are not portable across r
 | --- | --- |
 | `src/asjit.hpp` | The only header a consumer needs. Free of AsmJit by design |
 | `src/abi.hpp` | The register plan and the offsets into `asSVMRegisters`, asserted against the vendored SDK's own layout |
+| `src/script_object_layout.hpp` | Offsets into `asCScriptObject` for inline script-object reference counting |
+| `src/native_call_wrapper.cpp` | Non-inlined wrapper around the engine's `CallX64` so `/EHsc` keeps the catch frame active |
+| `src/bytecode_transformer.cpp` | Length-changing whole-function bytecode passes (function inlining, loop unrolling) |
 | `src/bytecode.hpp` | An instruction as the interpreter sees it, over the engine's own argument macros |
 | `src/emitter.cpp` | The instruction translations - one large switch, one case per opcode |
 | `src/function_compiler.cpp` | Control flow, block boundaries, register promotion, calls, and the two `Options` |

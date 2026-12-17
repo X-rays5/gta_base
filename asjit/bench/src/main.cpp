@@ -577,7 +577,9 @@ int main(int argc, char** argv) {
         continue;
       if (!variant.optimize_bytecode && !workload.run_bytecode_optimizer_variant)
         continue;
-      if ((variant.translate_returns || variant.translate_object_method_calls) && !workload.run_full_coverage_variant)
+      // The translated-return and object-method-call options are on in the shipped configuration, so
+      // the opt-in gate is keyed off the fullcov variant name rather than off the flag values.
+      if (std::strcmp(variant.name, "fullcov") == 0 && !workload.run_full_coverage_variant)
         continue;
 
       const auto measurement = Measure(workload, variant, repetitions);

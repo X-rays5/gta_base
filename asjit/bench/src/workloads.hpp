@@ -48,8 +48,8 @@ namespace base::asjit::bench {
     // engine's. They are on a `Variant` for the same reason the two above are: they change what the
     // *translator* does with the same bytecode, so a row under them is only readable next to its
     // `plain` twin, and the pair is what a default gets set from.
-    bool translate_returns = false;
-    bool translate_object_method_calls = false;
+    bool translate_returns = true;
+    bool translate_object_method_calls = true;
   };
 
   inline constexpr Variant kVariants[] = {
@@ -66,11 +66,8 @@ namespace base::asjit::bench {
       {"intdiv", false, /*disable_integer_division=*/false, /*optimize_bytecode=*/true},
       {"noopt", false, /*disable_integer_division=*/true, /*optimize_bytecode=*/false},
 
-      // Full opcode coverage: the two instructions the translator hands back by default - the return
-      // and the pointer-returning method call - are translated instead. This is the row that decides
-      // whether either should be on, and it is the only configuration in which those two translations
-      // run at all, so it is also their evidence. See `Workload::run_full_coverage_variant` for why
-      // workloads opt in rather than the whole suite running under it.
+      // Full opcode coverage: both Options flags are on by default now, so this variant runs the
+      // same configuration as plain; it is kept as the named full-coverage row.
       {"fullcov", false, /*disable_integer_division=*/true, /*optimize_bytecode=*/true,
        /*translate_returns=*/true, /*translate_object_method_calls=*/true},
   };

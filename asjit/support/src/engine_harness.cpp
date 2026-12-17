@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace base::asjit::support {
@@ -61,6 +62,19 @@ namespace base::asjit::support {
       if (msg->type != AngelScript::asMSGTYPE_ERROR)
         return;
       g_errors += std::string(msg->section != nullptr ? msg->section : "") + ":" + std::to_string(msg->row) + ": " + msg->message + "\n";
+    }
+
+    void SuspendHere() {
+      if (g_running_context != nullptr)
+        g_running_context->Suspend();
+    }
+
+    void ThrowCpp() {
+      throw std::runtime_error("native C++ exception");
+    }
+
+    void ThrowCppFloat(float /*x*/, double /*y*/) {
+      throw std::runtime_error("native C++ float exception");
     }
 
     void RegisterOutput(AngelScript::asIScriptEngine* engine) {
@@ -438,6 +452,12 @@ namespace base::asjit::support {
 
     RegisterOutput(engine);
     RegisterVariadic(engine);
+    engine->RegisterGlobalFunction("void SuspendHere()", AngelScript::asFUNCTION(SuspendHere),
+                                   AngelScript::asCALL_CDECL);
+    engine->RegisterGlobalFunction("void ThrowCpp()", AngelScript::asFUNCTION(ThrowCpp),
+                                   AngelScript::asCALL_CDECL);
+    engine->RegisterGlobalFunction("void ThrowCppFloat(float, double)", AngelScript::asFUNCTION(ThrowCppFloat),
+                                   AngelScript::asCALL_CDECL);
 
     if (config.use_jit) {
       // The options are read when a function is compiled rather than when one runs, and the module is

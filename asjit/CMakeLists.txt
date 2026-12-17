@@ -16,11 +16,13 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 add_library(${PROJECT_NAME} STATIC
         src/pch.hpp
         src/abi.hpp
+        src/script_object_layout.hpp
         src/bytecode.hpp
         src/emitter.hpp
         src/emitter.cpp
         src/runtime.hpp
         src/runtime.cpp
+        src/native_call_wrapper.cpp
         src/function_compiler.hpp
         src/function_compiler.cpp
         src/jit_compiler.hpp
@@ -29,6 +31,8 @@ add_library(${PROJECT_NAME} STATIC
         src/asjit.cpp
         src/bytecode_optimizer.hpp
         src/bytecode_optimizer.cpp
+        src/bytecode_transformer.hpp
+        src/bytecode_transformer.cpp
 )
 add_library(base::${PROJECT_NAME} ALIAS ${PROJECT_NAME})
 

@@ -90,51 +90,23 @@ namespace base::asjit {
 
   // Which instructions the translator takes, where taking one is a choice rather than a translation.
   //
-  // Exactly two opcodes in the bytecode set are in that position, and they are the two the emitter
-  // has no case for: `asBC_RET` and `asBC_Thiscall1`. Both *can* be translated - each was written,
-  // run against the differential suite and found to agree with the interpreter everywhere the suite
-  // reaches, including four frames of recursion for the return - and both cost more translated than
-  // handed back. The measurements are in the `asBC_RET` case in `function_compiler.cpp` and in the
-  // `asBC_Thiscall1` paragraph in `emitter.cpp`, and they are what the defaults below are set from.
-  //
-  // So the honest description of the shipped configuration is not "every opcode implemented", it is
-  // "199 of the 201 the VM can dispatch, 197 of them enabled by default, and the two disabled on
-  // measurement rather than on capability". Each term in that sentence has a source:
-  //
-  //   208  `asBCInfo` records in the engine's table (angelscript.h), of which one is the `asBCINFO`
-  //        macro's own parameter list and not an opcode, leaving 207.
-  //   201  of those reach the VM's dispatch table (as_context.cpp:2219). The other six - Block, LABEL,
-  //        LINE, ObjInfo, TryBlock, VarDecl - are metadata the engine consumes while finalizing a
-  //        module and never dispatches, so "translating" one is not a thing that can be done.
-  //   199  have a translation: 179 as cases in `emitter.cpp` and 20 reached before it in
-  //        `function_compiler.cpp`, which owns the control flow, the calls and the two options.
-  //     2   do not, which is the whole of the gap: `STR`, whose interpreter handler is
-  //        `asASSERT(false)`, and `CALLBND`, which needs an `import` the menu never writes. Both
-  //        arguments are in the default case of `emitter.cpp`, where the two are refused.
-  //
-  // Counting it this way rather than asserting a total is the point: every number above is one command
-  // against the source, not a claim about the translator. Keeping the two gated instructions behind a
-  // flag rather than deleting them is the same instinct at the other end - the differential suite runs
-  // under both configurations, so "they cost more than they save" is a test result, and a future engine
-  // version that moves either measurement is a default to change rather than a translation to rewrite.
-  //
-  // Nothing in the menu sets either flag. They exist for the tests and for the benchmark, which is
-  // where the numbers above come from.
+  // Of the 201 opcodes the VM can dispatch, 199 have a translation (`STR` and `CALLBND` do not) and
+  // all 199 are enabled by default. `asBC_RET` and `asBC_Thiscall1` remain behind Options flags only
+  // so the two translations can still be turned off and measured; with internal engine headers in use,
+  // the inline return pop and direct host-call marshalling make both cheaper than handing them back.
   struct Options {
     // Translate `asBC_RET`, the return from a script function.
     //
-    // Off by default. A return is the one instruction a call-heavy script is mostly made of, and the
-    // translation pays a call into the engine for the frame-pop predicate where the interpreter pays a
-    // load and a compare. See `function_compiler.cpp` for the table.
-    bool translate_returns = false;
+    // On by default: the translator pops the VM call stack inline from the context layout, which is
+    // cheaper than handing the return back to the interpreter and is what lets compiled script calls
+    // return natively to their compiled caller.
+    bool translate_returns = true;
 
     // Translate `asBC_Thiscall1`, the method call whose return value is written through a pointer.
     //
-    // Off by default, and for a second reason the return does not have: the only faithful route runs
-    // the same routine the interpreter's handler runs, so the translation is correct rather than
-    // merely close, but it does not remove the call - it removes the dispatch around it, which on this
-    // instruction is a smaller share of the cost than on the calls that *are* translated.
-    bool translate_object_method_calls = false;
+    // On by default: the translator emits the host call directly, and the instruction is the
+    // array-index hot path. The flag remains for measuring the old refusal.
+    bool translate_object_method_calls = true;
   };
 
   // Registers the compiler with `engine` and selects JIT interface version 2.

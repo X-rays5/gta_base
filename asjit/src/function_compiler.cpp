@@ -18,14 +18,24 @@
 #include "abi.hpp"
 #include "bytecode.hpp"
 #include "bytecode_optimizer.hpp"
+#include "bytecode_transformer.hpp"
 
 #include "emitter.hpp"
 #include "runtime.hpp"
+#include "script_object_layout.hpp"
 
-// Engine-internal free function already linked by this target; declared, not included, the same way
-// runtime.cpp reaches it. It returns the number of stack dwords the call consumed.
+// The engine's internal headers are allowed now: the call translator reads the system-function
+// interface and parameter types to emit the host call itself, and the return path reads the context's
+// calling-function field. They are PRIVATE to this target via vendor/angelscript.cmake.
+#include <as_config.h>
+#include <as_callfunc.h>
+#include <as_context.h>
+#include <as_datatype.h>
+#include <as_objecttype.h>
+#include <as_scriptengine.h>
+#include <as_scriptfunction.h>
+
 namespace AngelScript {
-  class asCContext;
   int CallSystemFunction(int id, asCContext* context);
 } // namespace AngelScript
 
@@ -1329,6 +1339,206 @@ namespace base::asjit {
       EmitRelation(a, RelationTestedBy(opcode), taken);
     }
 
+    // ------------------------------------------------------------------------
+    // Direct host call marshalling
+    // ------------------------------------------------------------------------
+    //
+    // A system function is described completely by its asCScriptFunction: the host address and
+    // calling convention live in sysFuncIntf, the argument and return layouts in parameterTypes and
+    // returnType. With the internal headers available the whole marshalling can be emitted inline
+    // instead of calling CallSystemFunction -> CallSystemFunctionNative -> CallX64, which copies
+    // every argument twice and saves ten registers per call.
+    //
+    // Only the shapes the Win64 ABI expresses directly are taken: fixed signatures, one host slot per
+    // parameter, values in GPR/XMM with overflow stack slots, no object-by-value parameters, no hidden
+    // return pointer, no auto-handle or cleanup work. Anything else returns false and the caller falls
+    // back to the engine's marshaller, which stays correct for every signature by construction.
+    struct DirectCallArg {
+      std::int32_t src_offset = 0; // bytes from the script stack pointer
+      std::uint8_t size = 0;       // 4 or 8 bytes read from the script stack
+      std::uint8_t slot = 0;       // host argument slot: 0..3 register, >=4 stack
+      bool fp = false;             // slot < 4 and read from XMM[slot]
+      bool is_double = false;
+    };
+
+    struct DirectCallPlan {
+      std::uintptr_t target = 0;
+      std::uintptr_t return_type_info = 0;
+      std::array<DirectCallArg, 32> args{};
+      std::size_t arg_count = 0;
+      std::uint8_t host_slots = 0;
+      std::int32_t pop_dwords = 0;
+      bool uses_stack_object = false;
+      bool return_handle = false;
+      bool return_float = false;
+      std::uint8_t return_size = 0;
+    };
+
+    // Offset of asCContext::m_callingSystemFunction, shared with the engine's own call path. The
+    // interpreter sets it around a system call so a native's SetException reaches the context.
+    inline constexpr std::int32_t kOffCallingSystemFunction =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCContext, m_callingSystemFunction));
+    inline constexpr std::int32_t kOffContextDoSuspend =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCContext, m_doSuspend));
+    inline constexpr std::int32_t kOffContextStatus =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCContext, m_status));
+    inline constexpr std::int32_t kOffContextLineCallback =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCContext, m_lineCallback));
+    inline constexpr std::int32_t kOffCallStack =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCContext, m_callStack));
+    inline constexpr std::int32_t kOffCallStackArray =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCArray<std::size_t>, array));
+    inline constexpr std::int32_t kOffCallStackLength =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCArray<std::size_t>, length));
+    inline constexpr std::int32_t kOffCurrentFunction =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCContext, m_currentFunction));
+    inline constexpr std::int32_t kOffStackIndex =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCContext, m_stackIndex));
+    inline constexpr std::int32_t kOffCallStackMaxLength =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCArray<std::size_t>, maxLength));
+    inline constexpr std::int32_t kOffStackBlocks =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCContext, m_stackBlocks));
+    inline constexpr std::int32_t kOffEngineFunctions =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptEngine, scriptFunctions));
+    inline constexpr std::int32_t kOffScriptData =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction, scriptData));
+    inline constexpr std::int32_t kOffSFDByteCode =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction::ScriptFunctionData, byteCode));
+    inline constexpr std::int32_t kOffSFDVariableSpace =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction::ScriptFunctionData, variableSpace));
+    inline constexpr std::int32_t kOffSFDStackNeeded =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction::ScriptFunctionData, stackNeeded));
+    inline constexpr std::int32_t kOffSFDJitFunction =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction::ScriptFunctionData, jitFunction));
+    inline constexpr std::int32_t kOffSFDVariables =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptFunction::ScriptFunctionData, variables));
+    inline constexpr std::int32_t kOffScriptObjectObjType =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCScriptObject, objType));
+    inline constexpr std::int32_t kOffObjectTypeVFT =
+        static_cast<std::int32_t>(asOFFSET(AngelScript::asCObjectType, virtualFunctionTable));
+
+    // Out-of-line so the emitted code can call the engine's own line-callback dispatch by address.
+    void InvokeLineCallback(AngelScript::asCContext* context) {
+      context->CallLineCallback();
+    }
+
+    [[nodiscard]] bool BuildDirectCallPlan(const AngelScript::asCScriptFunction* descr, DirectCallPlan& plan) {
+      if (descr == nullptr || descr->sysFuncIntf == nullptr || descr->sysFuncIntf->func == nullptr)
+        return false;
+
+      const auto* sys = descr->sysFuncIntf;
+      if (descr->funcType != AngelScript::asFUNC_SYSTEM)
+        return false;
+      if (descr->IsVariadic())
+        return false;
+
+      // A bound/fixed object, multiple-inheritance adjustment, composite wrapping, auto handles and
+      // argument cleanup all have host-side work this plan does not express.
+      if (sys->auxiliary != nullptr || sys->baseOffset != 0 || sys->compositeOffset != 0 ||
+          sys->isCompositeIndirect)
+        return false;
+      if (sys->hostReturnInMemory || sys->takesObjByVal || sys->returnAutoHandle)
+        return false;
+      if (sys->cleanArgs.GetLength() != 0)
+        return false;
+      for (AngelScript::asUINT i = 0; i < sys->paramAutoHandles.GetLength(); ++i) {
+        if (sys->paramAutoHandles[i])
+          return false;
+      }
+
+      bool obj_first = true;
+      switch (sys->callConv) {
+      case AngelScript::ICC_CDECL:
+      case AngelScript::ICC_STDCALL:
+        plan.uses_stack_object = false;
+        break;
+      case AngelScript::ICC_THISCALL:
+      case AngelScript::ICC_CDECL_OBJFIRST:
+        plan.uses_stack_object = true;
+        obj_first = true;
+        break;
+      case AngelScript::ICC_CDECL_OBJLAST:
+        plan.uses_stack_object = true;
+        obj_first = false;
+        break;
+      default:
+        return false;
+      }
+
+      const auto& ret = descr->returnType;
+      if (ret.GetTokenType() == AngelScript::ttQuestion || ret.IsFuncdef())
+        return false;
+      // Value-type returns are either returned through a caller buffer or in several registers with
+      // host-side rules of their own; references and handles are pointers and are handled below.
+      if (ret.IsObject() && !ret.IsObjectHandle() && !ret.IsReference())
+        return false;
+      plan.return_handle = ret.IsObjectHandle() && !ret.IsReference();
+      plan.return_float = sys->hostReturnFloat;
+      plan.return_size = static_cast<std::uint8_t>(sys->hostReturnSize);
+      if (plan.return_float) {
+        if (plan.return_size != 1 && plan.return_size != 2)
+          return false;
+      } else if (plan.return_size > 2) {
+        return false;
+      }
+      plan.return_type_info = reinterpret_cast<std::uintptr_t>(ret.GetTypeInfo());
+      plan.target = reinterpret_cast<std::uintptr_t>(sys->func);
+
+      const auto param_count = descr->parameterTypes.GetLength();
+      if (param_count + 1 > plan.args.size())
+        return false;
+
+      struct ParamInfo {
+        std::int32_t offset = 0;
+        std::uint8_t size = 0;
+        bool fp = false;
+        bool is_double = false;
+      };
+      std::array<ParamInfo, 32> params{};
+      const std::int32_t base = plan.uses_stack_object ? static_cast<std::int32_t>(sizeof(void*)) : 0;
+      std::int32_t offset = base;
+      std::int32_t param_dwords = 0;
+
+      for (AngelScript::asUINT i = 0; i < param_count; ++i) {
+        const auto& dt = descr->parameterTypes[i];
+        if (dt.GetTokenType() == AngelScript::ttQuestion || dt.IsFuncdef())
+          return false;
+        if (dt.IsObject() && !dt.IsObjectHandle() && !dt.IsReference())
+          return false; // by-value object: marshalled with a heap copy
+        const auto dwords = dt.GetSizeOnStackDWords();
+        // One host slot holds at most eight bytes; every supported parameter fits one.
+        if (dwords != 1 && dwords != 2)
+          return false;
+        const bool is_fp = !dt.IsReference() && (dt.IsFloatType() || dt.IsDoubleType());
+        params[i] = {offset, static_cast<std::uint8_t>(dwords * 4), is_fp,
+                     is_fp && dt.IsDoubleType()};
+        offset += dwords * 4;
+        param_dwords += dwords;
+      }
+      if (param_dwords != sys->paramSize)
+        return false;
+      constexpr std::int32_t kPtrDwords =
+          static_cast<std::int32_t>(sizeof(void*) / sizeof(AngelScript::asDWORD));
+      plan.pop_dwords = param_dwords + (plan.uses_stack_object ? kPtrDwords : 0);
+
+      const auto add_arg = [&](std::int32_t src_offset, std::uint8_t size, bool fp, bool is_double) {
+        const auto slot = static_cast<std::uint8_t>(plan.host_slots++);
+        plan.args[plan.arg_count++] = {src_offset, size, slot, fp && slot < 4, is_double};
+      };
+      const auto add_object = [&]() { add_arg(0, static_cast<std::uint8_t>(sizeof(void*)), false, false); };
+
+      if (plan.uses_stack_object && obj_first)
+        add_object();
+      for (AngelScript::asUINT i = 0; i < param_count; ++i)
+        add_arg(params[i].offset, params[i].size, params[i].fp, params[i].is_double);
+      if (plan.uses_stack_object && !obj_first)
+        add_object();
+
+      if (plan.host_slots > 24)
+        return false;
+      return true;
+    }
+
   } // namespace
 
   FunctionCompiler::Result FunctionCompiler::Compile(asmjit::JitRuntime& runtime, AngelScript::asIScriptFunction* func,
@@ -1338,6 +1548,7 @@ namespace base::asjit {
     if (func == nullptr)
       return result;
 
+    TransformByteCode(func);
     OptimizeByteCode(func);
 
     AngelScript::asUINT length_dwords = 0;
@@ -1788,21 +1999,62 @@ namespace base::asjit {
     // block. What those exits publish is the offset to *resume* at rather than one to run again, which
     // is the one difference between these and the fault exits - the instruction that bailed has
     // already had its effect, so the interpreter must not see it twice.
-    thread_local std::vector<std::pair<asmjit::Label, std::uint32_t>> suspend_storage;
+    // A SUSPEND instruction: the fast path tests doProcessSuspend and falls through; the slow path
+    // (out of line) runs the line callback and suspends if the callback or another thread asked for it.
+    struct SuspendStub {
+      asmjit::Label slow;
+      asmjit::Label resume;
+      std::uint32_t pc;
+      std::uint32_t next;
+    };
+    thread_local std::vector<SuspendStub> suspend_check_storage;
     thread_local std::vector<asmjit::Label> call_handback_storage;
     thread_local std::vector<std::pair<asmjit::Label, std::uint32_t>> call_interpreter_storage;
-    suspend_storage.clear();
+    suspend_check_storage.clear();
     call_handback_storage.clear();
     call_interpreter_storage.clear();
-    auto& suspend_stubs = suspend_storage;
+    auto& suspend_check_stubs = suspend_check_storage;
     auto& call_handback_stubs = call_handback_storage;
     auto& call_interpreter_stubs = call_interpreter_storage;
 
-    const auto bail_if_suspend = [&](std::int64_t resume_dwords) {
-      asmjit::Label quit = a.new_label();
+    // Post-call check for an instruction that returned from engine code. `doProcessSuspend` is set
+    // whenever a line callback is installed, because the interpreter's SUSPEND handler needs to see
+    // it - but a CALLSYS handler only acts on it when a suspension is pending or the status left
+    // active. Reading the context's own flags separates the two cases: the common line-callback call
+    // keeps running natively, while a pending suspend gets its status set the way the handler would.
+    struct EngineCheckStub {
+      asmjit::Label slow;
+      asmjit::Label resume;
+      asmjit::Label bail;
+      std::uint32_t resume_dwords;
+    };
+    thread_local std::vector<EngineCheckStub> engine_check_storage;
+    engine_check_storage.clear();
+    auto& engine_check_stubs = engine_check_storage;
+
+    // A native-to-native script call: the fast path builds the callee frame inline and calls its JIT
+    // entry directly; the slow stub keeps the engine's CallScriptFunction for everything the fast
+    // path cannot assume (interpreter callee, stack growth, line callback, deep recursion).
+    struct CallFastStub {
+      asmjit::Label slow;
+      asmjit::Label resume;
+      asmjit::Label handback;
+      asmjit::Label fast_handback;
+      std::int32_t function_id;
+      bool interface_call;
+    };
+    thread_local std::vector<CallFastStub> call_fast_storage;
+    call_fast_storage.clear();
+    auto& call_fast_stubs = call_fast_storage;
+
+    const auto bail_if_engine_changed = [&](std::int64_t resume_dwords) {
+      asmjit::Label slow = a.new_label();
+      asmjit::Label resume = a.new_label();
+      asmjit::Label bail = a.new_label();
       a.cmp(asmjit::x86::byte_ptr(reg::kRegs, static_cast<std::int32_t>(kOffDoProcessSuspend)), 0);
-      a.jne(quit);
-      suspend_stubs.emplace_back(quit, static_cast<std::uint32_t>(resume_dwords));
+      a.jne(slow);
+      a.bind(resume);
+      engine_check_stubs.push_back({slow, resume, bail, static_cast<std::uint32_t>(resume_dwords)});
     };
 
     // Every instruction that compiled a guard collects its exit here instead of emitting it in place,
@@ -1812,6 +2064,177 @@ namespace base::asjit {
     thread_local std::vector<std::pair<asmjit::Label, std::uint32_t>> fault_storage;
     fault_storage.clear();
     auto& fault_stubs = fault_storage;
+
+    // Native-to-native script call fast path, shared by direct calls and virtual method calls. The
+    // fast path pushes the VM call state and prepares the callee frame inline, then calls the callee's
+    // JIT entry directly; anything it cannot assume branches to an out-of-line slow stub that still
+    // goes through the engine's own call routine.
+    const auto emit_fast_script_call = [&](const AngelScript::asCScriptFunction* descr, std::int32_t function_id,
+                                           bool interface_call, std::int64_t next) {
+      publish_registers(next);
+
+      asmjit::Label slow = a.new_label();
+      asmjit::Label resume = a.new_label();
+      asmjit::Label handback = a.new_label();
+      asmjit::Label fast_handback = a.new_label();
+      call_handback_stubs.push_back(handback);
+
+      const auto next_address = blob_address + static_cast<std::uintptr_t>(next) * sizeof(ByteCode);
+
+      if (interface_call) {
+        // CALLINTF on a virtual script method: object pointer at the top of the script stack, then a
+        // vtable lookup on the object's type.
+        const auto vf_index = descr->vfTableIdx;
+        a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(reg::kStackPointer));
+        a.test(asmjit::x86::rax, asmjit::x86::rax);
+        a.jz(slow);
+        a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rax, kOffScriptObjectObjType));
+        a.test(asmjit::x86::rax, asmjit::x86::rax);
+        a.jz(slow);
+        a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::rax, kOffObjectTypeVFT + kOffCallStackLength));
+        a.cmp(asmjit::x86::ecx, static_cast<std::int32_t>(vf_index));
+        a.jbe(slow);
+        a.mov(asmjit::x86::r9, asmjit::x86::qword_ptr(asmjit::x86::rax, kOffObjectTypeVFT + kOffCallStackArray));
+        a.test(asmjit::x86::r9, asmjit::x86::r9);
+        a.jz(slow);
+        a.mov(asmjit::x86::r8, asmjit::x86::qword_ptr(asmjit::x86::r9, static_cast<std::int32_t>(vf_index) * 8));
+        a.test(asmjit::x86::r8, asmjit::x86::r8);
+        a.jz(slow);
+        a.mov(asmjit::x86::r9, asmjit::x86::qword_ptr(asmjit::x86::r8, kOffScriptData));
+        a.test(asmjit::x86::r9, asmjit::x86::r9);
+        a.jz(slow);
+      } else {
+        // Resolve the callee from the engine table, never baked: ids are recycled on module discard,
+        // and the caller's own code is released with its module.
+        a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
+        a.mov(asmjit::x86::r8, asmjit::x86::qword_ptr(asmjit::x86::rax, kOffEngineFunctions + kOffCallStackArray));
+        a.mov(asmjit::x86::ecx, asmjit::Imm(function_id));
+        a.cmp(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::rax, kOffEngineFunctions + kOffCallStackLength));
+        a.jae(slow);
+        a.mov(asmjit::x86::r8, asmjit::x86::qword_ptr(asmjit::x86::r8, asmjit::x86::rcx, 3));
+        a.test(asmjit::x86::r8, asmjit::x86::r8);
+        a.jz(slow);
+        a.mov(asmjit::x86::r9, asmjit::x86::qword_ptr(asmjit::x86::r8, kOffScriptData));
+        a.test(asmjit::x86::r9, asmjit::x86::r9);
+        a.jz(slow);
+      }
+
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+      a.cmp(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackMaxLength));
+      a.jae(slow);
+      a.cmp(asmjit::x86::eax, static_cast<std::int32_t>(64 * AngelScript::CALLSTACK_FRAME_SIZE));
+      a.jae(slow);
+
+      a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::r9, kOffSFDStackNeeded));
+      a.add(asmjit::x86::ecx, static_cast<std::int32_t>(AngelScript::RESERVE_STACK));
+      a.shl(asmjit::x86::rcx, 2);
+      a.mov(asmjit::x86::rdx, reg::kStackPointer);
+      a.sub(asmjit::x86::rdx, asmjit::x86::rcx);
+      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackBlocks + kOffCallStackLength), 0);
+      a.je(slow);
+      a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackIndex));
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffStackBlocks + kOffCallStackArray));
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rax, 3));
+      a.cmp(asmjit::x86::rdx, asmjit::x86::r11);
+      a.jb(slow);
+
+      // Callee must have compiled code with an entry at its first bytecode instruction.
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r9, kOffSFDJitFunction));
+      a.test(asmjit::x86::r11, asmjit::x86::r11);
+      a.jz(slow);
+      a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::r9, kOffSFDByteCode + kOffCallStackArray));
+      a.test(asmjit::x86::rdx, asmjit::x86::rdx);
+      a.jz(slow);
+      a.cmp(asmjit::x86::byte_ptr(asmjit::x86::rdx), static_cast<std::int32_t>(AngelScript::asBC_JitEntry));
+      a.jne(slow);
+      a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::rdx, 4));
+      a.test(asmjit::x86::rdx, asmjit::x86::rdx);
+      a.jz(slow);
+
+      a.sub(asmjit::x86::rsp, 96);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, 32), asmjit::x86::r11);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, 40), asmjit::x86::rdx);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, 48), asmjit::x86::r8);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, 56), asmjit::x86::r9);
+
+      a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+      a.mov(asmjit::x86::dword_ptr(asmjit::x86::rsp, 64), asmjit::x86::ecx);
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackArray));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 0), reg::kFramePointer);
+      a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCurrentFunction));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 8), asmjit::x86::rdx);
+      a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(next_address)));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 16), asmjit::x86::rax);
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 24), reg::kStackPointer);
+      a.mov(asmjit::x86::edx, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackIndex));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 32), asmjit::x86::rdx);
+      a.add(asmjit::x86::ecx, static_cast<std::int32_t>(AngelScript::CALLSTACK_FRAME_SIZE));
+      a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength), asmjit::x86::ecx);
+
+      a.mov(asmjit::x86::r8, asmjit::x86::qword_ptr(asmjit::x86::rsp, 48));
+      a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCurrentFunction), asmjit::x86::r8);
+      a.mov(asmjit::x86::r9, asmjit::x86::qword_ptr(asmjit::x86::rsp, 56));
+      a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r9, kOffSFDByteCode + kOffCallStackArray));
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffProgramPointer)), asmjit::x86::rax);
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackFramePointer)),
+            reg::kStackPointer);
+      a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r9, kOffSFDVariableSpace));
+      a.shl(asmjit::x86::rax, 2);
+      a.mov(asmjit::x86::rdx, reg::kStackPointer);
+      a.sub(asmjit::x86::rdx, asmjit::x86::rax);
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)), asmjit::x86::rdx);
+
+      const asmjit::Label no_heap_vars = a.new_label();
+      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r9, kOffSFDVariables + kOffCallStackLength), 0);
+      a.je(no_heap_vars);
+      a.mov(asmjit::x86::rcx, reg::kRegs);
+      call_native(reinterpret_cast<std::uintptr_t>(&runtime::ClearHeapVariables));
+      a.bind(no_heap_vars);
+
+      // PrepareScriptFunction's line-callback/suspension tail, matched order for order. Context
+      // fields already describe the callee, so the callback sees the same state the interpreter
+      // would show it; a requested suspension leaves the callee frame current and exits upward.
+      const asmjit::Label skip_suspend_check = a.new_label();
+      const asmjit::Label check_suspend_status = a.new_label();
+      const asmjit::Label after_line_callback = a.new_label();
+      a.cmp(asmjit::x86::byte_ptr(reg::kRegs, static_cast<std::int32_t>(kOffDoProcessSuspend)), 0);
+      a.je(skip_suspend_check);
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.cmp(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffContextLineCallback), 0);
+      a.je(after_line_callback);
+      a.mov(asmjit::x86::rcx, asmjit::x86::r10);
+      call_native(reinterpret_cast<std::uintptr_t>(&InvokeLineCallback));
+      a.bind(after_line_callback);
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.cmp(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffContextDoSuspend), 0);
+      a.je(check_suspend_status);
+      a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+            static_cast<std::int32_t>(AngelScript::asEXECUTION_SUSPENDED));
+      a.jmp(fast_handback);
+      a.bind(check_suspend_status);
+      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+            static_cast<std::int32_t>(AngelScript::asEXECUTION_ACTIVE));
+      a.jne(fast_handback);
+      a.bind(skip_suspend_check);
+
+      a.mov(asmjit::x86::rcx, reg::kRegs);
+      a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::rsp, 40));
+      a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::rsp, 32));
+      a.call(asmjit::x86::r11);
+
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::rsp, 64));
+      a.cmp(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+      a.jne(fast_handback);
+
+      a.add(asmjit::x86::rsp, 96);
+      a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+      a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+      a.bind(resume);
+
+      call_fast_stubs.push_back({slow, resume, handback, fast_handback, function_id, interface_call});
+    };
 
     for (std::size_t block_index = 0; block_index < blocks.size(); ++block_index) {
       auto& block = blocks[block_index];
@@ -1969,19 +2392,49 @@ namespace base::asjit {
           // The interpreter's own handler does exactly this: it sets `asEXECUTION_FINISHED` and
           // returns, and the VM stops before dispatching anything else.
           if (options.translate_returns) {
-            a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)), reg::kValueRegister);
-            flush_promoted();
-            a.mov(asmjit::x86::rcx, reg::kRegs);
-            a.mov(asmjit::x86::edx, asmjit::Imm(ins.sword0()));
-            call_native(reinterpret_cast<std::uintptr_t>(&runtime::ReturnFromScriptFunction));
+            // Inline RET over the VM's own call stack: the frame-pop predicate and the pop are a
+            // handful of loads and stores now that the context layout is available.
+            const asmjit::Label finish = a.new_label();
+            a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)),
+                  reg::kValueRegister);
 
-            const auto hand_back = a.new_label();
-            a.test(asmjit::x86::al, asmjit::x86::al);
-            a.je(hand_back);
+            a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+            a.mov(asmjit::x86::eax,
+                  asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength));
+            a.test(asmjit::x86::eax, asmjit::x86::eax);
+            a.je(finish);
+
+            a.mov(asmjit::x86::r11, asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackArray));
+            a.mov(asmjit::x86::ecx, asmjit::x86::eax);
+            a.sub(asmjit::x86::ecx, static_cast<std::int32_t>(AngelScript::CALLSTACK_FRAME_SIZE));
+            a.cmp(asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3), 0);
+            a.je(finish);
+
+            // length -= CALLSTACK_FRAME_SIZE; the restored words are the caller's state.
+            a.mov(asmjit::x86::eax, asmjit::x86::ecx);
+            a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffCallStack + kOffCallStackLength),
+                  asmjit::x86::eax);
+            a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 0));
+            a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackFramePointer)),
+                  asmjit::x86::rdx);
+            a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 8));
+            a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCurrentFunction), asmjit::x86::rdx);
+            a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 16));
+            a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffProgramPointer)),
+                  asmjit::x86::rdx);
+            a.mov(asmjit::x86::rdx, asmjit::x86::qword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 24));
+            if (const auto words = ins.word0(); words != 0)
+              a.add(asmjit::x86::rdx, asmjit::Imm(static_cast<std::int32_t>(words * 4)));
+            a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)),
+                  asmjit::x86::rdx);
+            a.mov(asmjit::x86::edx, asmjit::x86::dword_ptr(asmjit::x86::r11, asmjit::x86::rcx, 3, 32));
+            a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffStackIndex), asmjit::x86::edx);
 
             emit_epilogue();
 
-            a.bind(hand_back);
+            a.bind(finish);
+            a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+                  static_cast<std::int32_t>(AngelScript::asEXECUTION_FINISHED));
             emit_exit(pc);
 
             block.emitted = true;
@@ -2042,6 +2495,37 @@ namespace base::asjit {
           // is a bare epilogue rather than `emit_exit` for the reason that makes this instruction
           // different from every other: after the call the registers describe the *callee*, so
           // publishing this frame's pointers over them would throw the new frame away.
+          if (ins.opcode() == AngelScript::asBC_CALL && options.translate_returns) {
+            const auto* script_engine = reinterpret_cast<const AngelScript::asCScriptEngine*>(engine_address);
+            const auto function_id = ins.integer();
+            const AngelScript::asCScriptFunction* descr = nullptr;
+            if (function_id >= 0 &&
+                static_cast<AngelScript::asUINT>(function_id) < script_engine->scriptFunctions.GetLength())
+              descr = script_engine->scriptFunctions[static_cast<AngelScript::asUINT>(function_id)];
+            if (descr != nullptr && descr->funcType == AngelScript::asFUNC_SCRIPT && descr->scriptData != nullptr) {
+              emit_fast_script_call(descr, function_id, false, next);
+              block.emitted = true;
+              count_translated(ins.opcode());
+              pc = static_cast<std::uint32_t>(next);
+              continue;
+            }
+          }
+          if (ins.opcode() == AngelScript::asBC_CALLINTF && options.translate_returns) {
+            const auto* script_engine = reinterpret_cast<const AngelScript::asCScriptEngine*>(engine_address);
+            const auto function_id = ins.integer();
+            const AngelScript::asCScriptFunction* descr = nullptr;
+            if (function_id >= 0 &&
+                static_cast<AngelScript::asUINT>(function_id) < script_engine->scriptFunctions.GetLength())
+              descr = script_engine->scriptFunctions[static_cast<AngelScript::asUINT>(function_id)];
+            if (descr != nullptr && descr->funcType == AngelScript::asFUNC_VIRTUAL && descr->vfTableIdx >= 0) {
+              emit_fast_script_call(descr, function_id, true, next);
+              block.emitted = true;
+              count_translated(ins.opcode());
+              pc = static_cast<std::uint32_t>(next);
+              continue;
+            }
+          }
+
           publish_registers(next);
 
           a.mov(asmjit::x86::rcx, reg::kRegs);
@@ -2110,7 +2594,7 @@ namespace base::asjit {
           a.bind(continue_caller);
           a.mov(reg::kStackPointer, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
           a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
-          bail_if_suspend(next);
+          bail_if_engine_changed(next);
 
           block.emitted = true;
           count_translated(ins.opcode());
@@ -2132,6 +2616,119 @@ namespace base::asjit {
         // `asBC_Thiscall1` paragraph has the measurements; they are what the default is set from.
         if (ins.opcode() == AngelScript::asBC_CALLSYS ||
             (options.translate_object_method_calls && ins.opcode() == AngelScript::asBC_Thiscall1)) {
+          // Direct host call for the signatures the Win64 ABI expresses without engine help. The
+          // fallback below still handles everything else, including generic/variadic calls and any
+          // calling convention the plan refuses.
+          if (ins.opcode() == AngelScript::asBC_CALLSYS || ins.opcode() == AngelScript::asBC_Thiscall1) {
+            const auto* script_engine = reinterpret_cast<const AngelScript::asCScriptEngine*>(engine_address);
+            const auto function_id = ins.integer();
+            const AngelScript::asCScriptFunction* descr = nullptr;
+            if (function_id >= 0 &&
+                static_cast<AngelScript::asUINT>(function_id) < script_engine->scriptFunctions.GetLength())
+              descr = script_engine->scriptFunctions[static_cast<AngelScript::asUINT>(function_id)];
+
+            DirectCallPlan plan;
+            if (BuildDirectCallPlan(descr, plan)) {
+              publish_registers(pc);
+
+              // A method call's object pointer is the first word of the argument block and the engine
+              // raises before touching anything if it is null. Handing the instruction back lets the
+              // interpreter produce the exact exception and stack behaviour.
+              if (plan.uses_stack_object) {
+                asmjit::Label null_object = a.new_label();
+                a.cmp(asmjit::x86::qword_ptr(reg::kStackPointer), 0);
+                a.je(null_object);
+                fault_stubs.emplace_back(null_object, static_cast<std::uint32_t>(pc));
+              }
+
+              // CallSystemFunction publishes the return type before the host call and marks the
+              // context as inside a system call so a native can raise a script exception.
+              a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(plan.return_type_info)));
+              a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectType)), asmjit::x86::rax);
+              a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+              a.mov(asmjit::x86::r11,
+                    asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(descr))));
+              a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), asmjit::x86::r11);
+
+              // Pre-marshal into the host-slot buffer and call through the guarded helper, which
+              // wraps CallX64 in the engine's C++ exception conversion. Calls made directly from
+              // generated code would have no catch frame for a throwing native.
+              const std::int32_t kStructOffset = 32;
+              const std::int32_t kFrameSize =
+                  kStructOffset + ((static_cast<std::int32_t>(sizeof(runtime::NativeCallArgs)) + 15) & ~15);
+              const std::int32_t all_base = kStructOffset +
+                  static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, all));
+              const std::int32_t floats_base = kStructOffset +
+                  static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, floats));
+              a.sub(asmjit::x86::rsp, kFrameSize);
+
+              for (std::size_t i = 0; i < plan.arg_count; ++i) {
+                const auto& arg = plan.args[i];
+                if (arg.size == 4)
+                  a.mov(asmjit::x86::eax,
+                        asmjit::x86::dword_ptr(reg::kStackPointer, arg.src_offset));
+                else
+                  a.mov(asmjit::x86::rax,
+                        asmjit::x86::qword_ptr(reg::kStackPointer, arg.src_offset));
+                const std::int32_t dest = all_base + static_cast<std::int32_t>(arg.slot) * 8;
+                a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, dest), asmjit::x86::rax);
+                if (arg.fp && arg.slot < 4) {
+                  const std::int32_t fdest = floats_base + static_cast<std::int32_t>(arg.slot) * 8;
+                  a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, fdest), asmjit::x86::rax);
+                }
+              }
+
+              a.mov(asmjit::x86::dword_ptr(
+                        asmjit::x86::rsp,
+                        kStructOffset +
+                            static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, param_size_bytes))),
+                    asmjit::Imm(static_cast<std::int32_t>(plan.host_slots) * 8));
+              const std::int32_t return_kind =
+                  plan.return_float ? (plan.return_size == 1 ? 1 : 2) : 0;
+              a.mov(asmjit::x86::dword_ptr(
+                        asmjit::x86::rsp,
+                        kStructOffset +
+                            static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, return_kind))),
+                    asmjit::Imm(return_kind));
+              bool fast_int_args = plan.host_slots <= 4;
+              for (std::size_t i = 0; i < plan.arg_count; ++i)
+                fast_int_args = fast_int_args && !plan.args[i].fp;
+              a.mov(asmjit::x86::dword_ptr(
+                        asmjit::x86::rsp,
+                        kStructOffset +
+                            static_cast<std::int32_t>(offsetof(runtime::NativeCallArgs, fast_int_args))),
+                    asmjit::Imm(fast_int_args ? 1 : 0));
+
+              a.mov(asmjit::x86::rcx, reg::kRegs);
+              a.mov(asmjit::x86::rdx, asmjit::Imm(static_cast<std::uint64_t>(plan.target)));
+              a.lea(asmjit::x86::r8, asmjit::x86::ptr(asmjit::x86::rsp, kStructOffset));
+              call_native(reinterpret_cast<std::uintptr_t>(&runtime::CallNativeGuard));
+              a.add(asmjit::x86::rsp, kFrameSize);
+
+              a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+              a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10, kOffCallingSystemFunction), 0);
+
+              if (plan.return_handle) {
+                a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffObjectRegister)),
+                      asmjit::x86::rax);
+              } else if (plan.return_size == 1) {
+                // Covers 32-bit primitives and the float return already extracted from xmm0.
+                a.mov(reg::kValueRegister.r32(), asmjit::x86::eax);
+              } else {
+                // Covers void, 64-bit primitives and the double return already extracted from xmm0.
+                a.mov(reg::kValueRegister, asmjit::x86::rax);
+              }
+
+              a.add(reg::kStackPointer, plan.pop_dwords * 4);
+              bail_if_engine_changed(next);
+
+              emitter.ResetBlockGuards();
+              block.emitted = true;
+              count_translated(ins.opcode());
+              pc = static_cast<std::uint32_t>(next);
+              continue;
+            }
+          }
           // A call to a function registered by the application - every native, every method on a
           // registered type, every `log::` and every `array` operation a menu script makes. The SDK's
           // own JIT guide lists the instructions that set up a call among those "not meant to be
@@ -2178,7 +2775,7 @@ namespace base::asjit {
           a.lea(reg::kStackPointer, asmjit::x86::ptr(reg::kStackPointer, asmjit::x86::rax, 2));
           a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
 
-          bail_if_suspend(next);
+          bail_if_engine_changed(next);
 
           emitter.ResetBlockGuards();
           block.emitted = true;
@@ -2260,7 +2857,7 @@ namespace base::asjit {
             // suspension this cannot see is the VM's to take at the next point it checks for one, and
             // the exception it can see has already had its memory freed by the helper - all that is
             // left of it is to stop here.
-            bail_if_suspend(next);
+            bail_if_engine_changed(next);
 
             block.emitted = true;
             count_translated(ins.opcode());
@@ -2307,26 +2904,38 @@ namespace base::asjit {
           a.test(asmjit::x86::r10, asmjit::x86::r10);
           a.je(done);
 
-          publish_registers(pc);
-
           const auto object_flags = object_type->GetFlags();
           if ((object_flags & AngelScript::asOBJ_SCRIPT_OBJECT) != 0 &&
               (object_flags & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
+            // Fast path: another reference remains, so the engine's destructor and weakref checks are
+            // not reached. The full Release stays in the helper when this is the last reference.
+            asmjit::Label slow = a.new_label();
+            a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::r10, kOffScriptObjectRefCount));
+            a.cmp(asmjit::x86::ecx, 1);
+            a.jbe(slow);
+            a.and_(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffScriptObjectFlags),
+                   static_cast<std::int32_t>(~kScriptObjectGcFlag & 0xFF));
+            a.lock().sub(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffScriptObjectRefCount), 1);
+            a.mov(slot, asmjit::Imm(0));
+            a.jmp(done);
+
+            a.bind(slow);
+            publish_registers(pc);
             a.mov(asmjit::x86::rcx, asmjit::x86::r10);
             call_native(reinterpret_cast<std::uintptr_t>(&runtime::ReleaseScriptHandle));
+            a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+            a.mov(slot, asmjit::Imm(0));
+            bail_if_engine_changed(next);
           } else {
+            publish_registers(pc);
             a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
             a.mov(asmjit::x86::rdx, asmjit::x86::r10);
             a.mov(asmjit::x86::r8, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
             call_native(reinterpret_cast<std::uintptr_t>(&runtime::ReleaseObject));
+            a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+            a.mov(slot, asmjit::Imm(0));
+            bail_if_engine_changed(next);
           }
-
-          // Cleared *after* the release and never before: the release is what needs the pointer, and
-          // a hand-off must not find the variable still holding an object that has just been freed.
-          a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
-          a.mov(slot, asmjit::Imm(0));
-
-          bail_if_suspend(next);
 
           a.bind(done);
 
@@ -2362,27 +2971,66 @@ namespace base::asjit {
 
           const auto object_flags = object_type->GetFlags();
           if ((object_flags & (AngelScript::asOBJ_NOCOUNT | AngelScript::asOBJ_VALUE)) == 0) {
-            publish_registers(pc);
-
-            // The destination address, the source pointer and the type. The store back into the
-            // destination is the helper's last act and is not repeated here - it has to follow both
-            // reference count updates, which is the one ordering detail that is not obvious from the
-            // bytecode and is why the two are not separate helpers.
             if ((object_flags & AngelScript::asOBJ_SCRIPT_OBJECT) != 0) {
+              // Inline the refcount fast path when both sides are ordinary counted objects: release
+              // needs the engine only for the last reference, addref only for a resurrected object.
+              asmjit::Label slow = a.new_label();
+              asmjit::Label check_source = a.new_label();
+              asmjit::Label fast_mutate = a.new_label();
+              asmjit::Label release_done = a.new_label();
+              asmjit::Label addref_done = a.new_label();
+              asmjit::Label done = a.new_label();
+
+              a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r10));
+              a.test(asmjit::x86::rax, asmjit::x86::rax);
+              a.jz(check_source);
+              a.mov(asmjit::x86::ecx, asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptObjectRefCount));
+              a.cmp(asmjit::x86::ecx, 1);
+              a.jbe(slow);
+
+              a.bind(check_source);
+              a.test(asmjit::x86::r11, asmjit::x86::r11);
+              a.jz(fast_mutate);
+              a.test(asmjit::x86::byte_ptr(asmjit::x86::r11, kOffScriptObjectFlags),
+                     static_cast<std::int32_t>(kScriptObjectHasReachedZero));
+              a.jne(slow);
+
+              a.bind(fast_mutate);
+              a.test(asmjit::x86::rax, asmjit::x86::rax);
+              a.jz(release_done);
+              a.and_(asmjit::x86::byte_ptr(asmjit::x86::rax, kOffScriptObjectFlags),
+                     static_cast<std::int32_t>(~kScriptObjectGcFlag & 0xFF));
+              a.lock().sub(asmjit::x86::dword_ptr(asmjit::x86::rax, kOffScriptObjectRefCount), 1);
+              a.bind(release_done);
+
+              a.test(asmjit::x86::r11, asmjit::x86::r11);
+              a.jz(addref_done);
+              a.and_(asmjit::x86::byte_ptr(asmjit::x86::r11, kOffScriptObjectFlags),
+                     static_cast<std::int32_t>(~kScriptObjectGcFlag & 0xFF));
+              a.lock().add(asmjit::x86::dword_ptr(asmjit::x86::r11, kOffScriptObjectRefCount), 1);
+              a.bind(addref_done);
+
+              a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::r11);
+              a.jmp(done);
+
+              a.bind(slow);
+              publish_registers(pc);
               a.mov(asmjit::x86::rcx, asmjit::x86::r10);
               a.mov(asmjit::x86::rdx, asmjit::x86::r11);
               call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignScriptHandle));
+              a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+              bail_if_engine_changed(next);
+              a.bind(done);
             } else {
+              publish_registers(pc);
               a.mov(asmjit::x86::rcx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
               a.mov(asmjit::x86::rdx, asmjit::x86::r10);
               a.mov(asmjit::x86::r8, asmjit::x86::r11);
               a.mov(asmjit::x86::r9, asmjit::Imm(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(object_type))));
               call_native(reinterpret_cast<std::uintptr_t>(&runtime::AssignHandle));
+              a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+              bail_if_engine_changed(next);
             }
-
-            a.mov(reg::kValueRegister, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
-
-            bail_if_suspend(next);
           } else {
             // A type that neither counts references nor has a destructor owns nothing that could
             // raise, so there is nothing for the helper to do and the whole instruction is the store.
@@ -2440,18 +3088,18 @@ namespace base::asjit {
         }
 
         if (ins.opcode() == AngelScript::asBC_SUSPEND) {
-          // A suspend is only sometimes a suspend. The handler does nothing at all unless
-          // regs->doProcessSuspend is set, and that field is the interface's own answer to "may a
-          // compiled block run past this point" - it is set while a line callback or a pending
-          // suspension needs servicing and clear otherwise. So the whole instruction compiles to one
-          // test: break out when the interpreter has something to do, carry on when it does not.
-          //
-          // Getting this wrong in the permissive direction would be the worse failure. The compiler
-          // turns every statement's line cue into a SUSPEND, so a JIT that always ran past them would
-          // never give the context a chance to fire the line callback - which is what a script
-          // timeout is built on - and an unbounded script would hang the game thread instead of being
-          // aborted.
-          bail_if_suspend(pc);
+          // Fast path: doProcessSuspend is clear, so there is nothing to service. The slow path is
+          // out of line and runs the same sequence the interpreter's SUSPEND handler does: publish
+          // the current position, call the line callback if one is installed, and suspend at the next
+          // instruction if a suspension was requested. Continuing natively afterwards is what keeps
+          // line-callback runs from paying a full interpreter round trip per statement.
+          asmjit::Label slow = a.new_label();
+          asmjit::Label resume = a.new_label();
+          a.cmp(asmjit::x86::byte_ptr(reg::kRegs, static_cast<std::int32_t>(kOffDoProcessSuspend)), 0);
+          a.jne(slow);
+          a.bind(resume);
+          suspend_check_stubs.push_back({slow, resume, static_cast<std::uint32_t>(pc),
+                                         static_cast<std::uint32_t>(next)});
 
           block.emitted = true;
           count_translated(ins.opcode());
@@ -2969,14 +3617,125 @@ namespace base::asjit {
       emit_exit(stub_pc);
     }
 
-    for (const auto& [label, stub_pc] : suspend_stubs) {
-      a.bind(label);
-      emit_exit(stub_pc);
+    for (const auto& stub : suspend_check_stubs) {
+      // A leaf function can have promoted variables in volatile registers. The slow path calls out
+      // to the line callback and uses r10 as scratch, so any such registers are saved across it.
+      std::array<const PromotedVar*, 16> volatile_gp{};
+      std::array<const PromotedVar*, 16> volatile_xmm{};
+      std::size_t volatile_gp_count = 0;
+      std::size_t volatile_xmm_count = 0;
+      for (std::size_t i = 0; i < promotion.count; ++i) {
+        const auto& promoted = promotion.vars[i];
+        if (!promoted.is_volatile)
+          continue;
+        if (promoted.is_xmm)
+          volatile_xmm[volatile_xmm_count++] = &promoted;
+        else
+          volatile_gp[volatile_gp_count++] = &promoted;
+      }
+      const std::int32_t save_bytes = static_cast<std::int32_t>(volatile_gp_count * 8 + volatile_xmm_count * 16);
+      const std::int32_t save_stack = save_bytes > 0 ? 32 + ((save_bytes + 15) & ~15) : 0;
+      const auto save_volatiles = [&]() {
+        std::int32_t offset = 32;
+        for (std::size_t i = 0; i < volatile_xmm_count; ++i, offset += 16)
+          a.movdqu(asmjit::x86::xmmword_ptr(asmjit::x86::rsp, offset), volatile_xmm[i]->vec);
+        for (std::size_t i = 0; i < volatile_gp_count; ++i, offset += 8)
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, offset), volatile_gp[i]->reg);
+      };
+      const auto restore_volatiles = [&]() {
+        std::int32_t offset = 32;
+        for (std::size_t i = 0; i < volatile_xmm_count; ++i, offset += 16)
+          a.movdqu(volatile_xmm[i]->vec, asmjit::x86::xmmword_ptr(asmjit::x86::rsp, offset));
+        for (std::size_t i = 0; i < volatile_gp_count; ++i, offset += 8)
+          a.mov(volatile_gp[i]->reg, asmjit::x86::qword_ptr(asmjit::x86::rsp, offset));
+      };
+
+      a.bind(stub.slow);
+      if (save_stack > 0) {
+        a.sub(asmjit::x86::rsp, save_stack);
+        save_volatiles();
+      }
+
+      a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(
+                                   blob_address + static_cast<std::uintptr_t>(stub.pc) * sizeof(ByteCode))));
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffProgramPointer)),
+            asmjit::x86::rax);
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)),
+            reg::kStackPointer);
+      a.mov(asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)),
+            reg::kValueRegister);
+
+      const asmjit::Label after_callback = a.new_label();
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.cmp(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffContextLineCallback), 0);
+      a.je(after_callback);
+      a.mov(asmjit::x86::rcx, asmjit::x86::r10);
+      call_native(reinterpret_cast<std::uintptr_t>(&InvokeLineCallback));
+      a.bind(after_callback);
+
+      const asmjit::Label suspended = a.new_label();
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.cmp(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffContextDoSuspend), 0);
+      a.jne(suspended);
+      if (save_stack > 0) {
+        restore_volatiles();
+        a.add(asmjit::x86::rsp, save_stack);
+      }
+      a.jmp(stub.resume);
+
+      a.bind(suspended);
+      a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+            static_cast<std::int32_t>(AngelScript::asEXECUTION_SUSPENDED));
+      if (save_stack > 0) {
+        restore_volatiles();
+        a.add(asmjit::x86::rsp, save_stack);
+      }
+      a.mov(asmjit::x86::rax, asmjit::Imm(static_cast<std::uint64_t>(
+                                   blob_address + static_cast<std::uintptr_t>(stub.next) * sizeof(ByteCode))));
+      a.jmp(shared_exit);
     }
 
     for (const auto& [label, stub_pc] : call_interpreter_stubs) {
       a.bind(label);
       emit_exit(stub_pc);
+    }
+
+    for (const auto& stub : call_fast_stubs) {
+      a.bind(stub.fast_handback);
+      a.add(asmjit::x86::rsp, 96);
+      a.jmp(stub.handback);
+
+      a.bind(stub.slow);
+      a.mov(asmjit::x86::rcx, reg::kRegs);
+      a.mov(asmjit::x86::rdx, asmjit::Imm(static_cast<std::uint64_t>(engine_address)));
+      a.mov(asmjit::x86::r8d, asmjit::Imm(stub.function_id));
+      call_native(reinterpret_cast<std::uintptr_t>(stub.interface_call ? &runtime::EnterInterfaceMethod
+                                                                       : &runtime::EnterScriptFunction));
+      a.test(asmjit::x86::al, asmjit::x86::al);
+      a.je(stub.handback);
+      a.mov(reg::kStackPointer,
+            asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffStackPointer)));
+      a.mov(reg::kValueRegister,
+            asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffValueRegister)));
+      a.jmp(stub.resume);
+    }
+
+    for (const auto& stub : engine_check_stubs) {
+      const asmjit::Label check_status = a.new_label();
+      a.bind(stub.slow);
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(reg::kRegs, static_cast<std::int32_t>(kOffContext)));
+      a.cmp(asmjit::x86::byte_ptr(asmjit::x86::r10, kOffContextDoSuspend), 0);
+      a.je(check_status);
+      a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+            static_cast<std::int32_t>(AngelScript::asEXECUTION_SUSPENDED));
+      a.jmp(stub.bail);
+      a.bind(check_status);
+      a.cmp(asmjit::x86::dword_ptr(asmjit::x86::r10, kOffContextStatus),
+            static_cast<std::int32_t>(AngelScript::asEXECUTION_ACTIVE));
+      a.jne(stub.bail);
+      a.jmp(stub.resume);
+      a.bind(stub.bail);
+      emit_exit(stub.resume_dwords);
     }
 
     for (const auto& label : call_handback_stubs) {
