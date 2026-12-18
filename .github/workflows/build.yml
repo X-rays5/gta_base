@@ -54,24 +54,45 @@ jobs:
             vcpkg/vcpkg.exe
           retention-days: 1
 
-  codeql:
-    name: CodeQL (${{ matrix.language }})
+  codeql-actions:
+    name: CodeQL (actions)
+    runs-on: windows-2025
+    permissions:
+      security-events: write
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4.39.7
+        with:
+          languages: actions
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4.39.7
+        with:
+          category: /language:actions
+          output: ${{ github.workspace }}/results/codeql
+          upload: failure-only
+
+      - name: Upload CodeQL SARIF
+        uses: github/codeql-action/upload-sarif@v4.39.7
+        with:
+          sarif_file: ${{ github.workspace }}/results/codeql
+
+  codeql-cpp:
+    name: CodeQL (c-cpp)
     needs: vcpkg
     runs-on: windows-2025
     permissions:
       security-events: write
       packages: read
       contents: read
-      actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - language: actions
-            build-mode: none
-          - language: c-cpp
-            build-mode: manual
-
     env:
       BUILD_DIR: ${{ github.workspace }}/build
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
@@ -83,14 +104,12 @@ jobs:
           fetch-depth: 0
 
       - name: Download vcpkg packages
-        if: matrix.language == 'c-cpp'
         uses: actions/download-artifact@v8.0.2
         with:
           name: vcpkg
           path: vcpkg
 
       - name: Cache CPM sources
-        if: matrix.language == 'c-cpp'
         uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.vendor
@@ -99,7 +118,6 @@ jobs:
             cpm-${{ runner.os }}-
 
       - name: Cache CMake dependencies
-        if: matrix.language == 'c-cpp'
         uses: actions/cache@v6.1.0
         with:
           path: |
@@ -113,11 +131,10 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4.39.7
         with:
-          languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
+          languages: c-cpp
+          build-mode: manual
 
       - name: Build for CodeQL
-        if: matrix.language == 'c-cpp'
         run: |
           New-Item -ItemType directory -Path ${{ env.BUILD_DIR }} -Force
           choco install ninja -y
@@ -132,12 +149,11 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4.39.7
         with:
-          category: /language:${{matrix.language}}
+          category: /language:c-cpp
           output: ${{ github.workspace }}/results/codeql
           upload: failure-only
 
       - name: Filter CPP SARIF to exclude build directory
-        if: matrix.language == 'c-cpp'
         uses: advanced-security/filter-sarif@v1.1
         with:
           input: ${{ github.workspace }}/results/codeql/cpp.sarif
