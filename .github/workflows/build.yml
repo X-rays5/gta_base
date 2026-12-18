@@ -94,7 +94,7 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.vendor
-          key: cpm-${{ runner.os }}-${{ hashFiles('vendor/*.cmake', 'cmake_scripts/**', 'vcpkg.json', 'vcpkg-configuration.json') }}
+          key: cpm-${{ runner.os }}-${{ hashFiles('vendor/*.cmake', 'cmake_scripts/**') }}
           restore-keys: |
             cpm-${{ runner.os }}-
 
@@ -102,7 +102,10 @@ jobs:
         if: matrix.language == 'c-cpp'
         uses: actions/cache@v6.1.0
         with:
-          path: ${{ env.BUILD_DIR }}/_deps
+          path: |
+            ${{ env.BUILD_DIR }}/_deps
+            ${{ env.BUILD_DIR }}/asjit/angelscript
+            ${{ env.BUILD_DIR }}/asjit/asmjit
           key: deps-${{ runner.os }}-Debug-${{ hashFiles('vendor/*.cmake', 'CMakeLists.txt', '**/CMakeLists.txt', 'cmake_scripts/**') }}
           restore-keys: |
             deps-${{ runner.os }}-Debug-
@@ -210,7 +213,7 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: ${{ github.workspace }}/.vendor
-          key: cpm-${{ runner.os }}-${{ hashFiles('vendor/*.cmake', 'cmake_scripts/**', 'vcpkg.json', 'vcpkg-configuration.json') }}
+          key: cpm-${{ runner.os }}-${{ hashFiles('vendor/*.cmake', 'cmake_scripts/**') }}
           restore-keys: |
             cpm-${{ runner.os }}-
 
@@ -218,7 +221,10 @@ jobs:
         if: matrix.language == 'c-cpp'
         uses: actions/cache@v6.1.0
         with:
-          path: ${{ env.BUILD_DIR }}/_deps
+          path: |
+            ${{ env.BUILD_DIR }}/_deps
+            ${{ env.BUILD_DIR }}/asjit/angelscript
+            ${{ env.BUILD_DIR }}/asjit/asmjit
           key: deps-${{ runner.os }}-${{ matrix.build-config }}-${{ hashFiles('vendor/*.cmake', 'CMakeLists.txt', '**/CMakeLists.txt', 'cmake_scripts/**') }}
           restore-keys: |
             deps-${{ runner.os }}-${{ matrix.build-config }}-
