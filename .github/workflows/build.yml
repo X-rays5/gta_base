@@ -314,7 +314,7 @@ jobs:
         with:
           name: build-artifacts-${{ matrix.build-config }}
           path: |
-            ${{ env.BUILD_DIR }}/**/menu_bin/**/*.exe
-            ${{ env.BUILD_DIR }}/**/menu_bin/**/*.dll
-            ${{ env.BUILD_DIR }}/**/menu_bin/**/*.pdb
+            ${{ env.BUILD_DIR }}/**/*.exe
+            ${{ env.BUILD_DIR }}/**/*.dll
+            ${{ env.BUILD_DIR }}/**/*.pdb
           retention-days: 7
