@@ -134,8 +134,9 @@ jobs:
           Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
           Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=amd64"
           
-          # Use Ninja generator with MSVC compiler
-          cmake -S . -B ${{ env.BUILD_DIR }} -G "Ninja" -DCMAKE_BUILD_TYPE=${{ matrix.build-config }}
+          # Use Ninja generator with MSVC compiler. Reuse the packages vcpkg-action already
+          # installed instead of letting the toolchain reinstall the manifest a second time.
+          cmake -S . -B ${{ env.BUILD_DIR }} -G "Ninja" -DCMAKE_BUILD_TYPE=${{ matrix.build-config }} ${{ steps.vcpkg.outputs.vcpkg-cmake-config }} -DVCPKG_INSTALLED_DIR=${{ github.workspace }}/vcpkg/installed
           
           build-wrapper-win-x86-64 --out-dir ${{ env.BUILD_WRAPPER_OUT_DIR }} cmake --build ${{ env.BUILD_DIR }}
 
