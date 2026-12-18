@@ -54,6 +54,100 @@ jobs:
             vcpkg/vcpkg.exe
           retention-days: 1
 
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    needs: vcpkg
+    runs-on: windows-2025
+    permissions:
+      security-events: write
+      packages: read
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: c-cpp
+            build-mode: manual
+
+    env:
+      BUILD_DIR: ${{ github.workspace }}/build
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download vcpkg packages
+        if: matrix.language == 'c-cpp'
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: vcpkg
+          path: vcpkg
+
+      - name: Cache CPM sources
+        if: matrix.language == 'c-cpp'
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.vendor
+          key: cpm-${{ runner.os }}-${{ hashFiles('vendor/*.cmake', 'cmake_scripts/**', 'vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            cpm-${{ runner.os }}-
+
+      - name: Cache CMake dependencies
+        if: matrix.language == 'c-cpp'
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ env.BUILD_DIR }}/_deps
+          key: deps-${{ runner.os }}-Debug-${{ hashFiles('vendor/*.cmake', 'CMakeLists.txt', '**/CMakeLists.txt', 'cmake_scripts/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-Debug-
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Build for CodeQL
+        if: matrix.language == 'c-cpp'
+        run: |
+          New-Item -ItemType directory -Path ${{ env.BUILD_DIR }} -Force
+          choco install ninja -y
+
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=amd64"
+
+          cmake -S . -B ${{ env.BUILD_DIR }} -G "Ninja" -DCMAKE_BUILD_TYPE=Debug -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_INSTALLED_DIR=${{ github.workspace }}/vcpkg/installed
+          cmake --build ${{ env.BUILD_DIR }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4.39.7
+        with:
+          category: /language:${{matrix.language}}
+          output: ${{ github.workspace }}/results/codeql
+          upload: failure-only
+
+      - name: Filter CPP SARIF to exclude build directory
+        if: matrix.language == 'c-cpp'
+        uses: advanced-security/filter-sarif@v1.1
+        with:
+          input: ${{ github.workspace }}/results/codeql/cpp.sarif
+          output: ${{ github.workspace }}/results/codeql/cpp.sarif
+          patterns: |
+            -build/**
+            -.vendor/**
+
+      - name: Upload CodeQL SARIF
+        uses: github/codeql-action/upload-sarif@v4.39.7
+        with:
+          sarif_file: ${{ github.workspace }}/results/codeql
+
   build:
     name: Build & Analyze
     needs: vcpkg
@@ -79,9 +173,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - language: actions
-            build-mode: none
-            build-config: Debug
           - language: c-cpp
             build-mode: manual
             build-config: Release
@@ -131,13 +222,6 @@ jobs:
           key: deps-${{ runner.os }}-${{ matrix.build-config }}-${{ hashFiles('vendor/*.cmake', 'CMakeLists.txt', '**/CMakeLists.txt', 'cmake_scripts/**') }}
           restore-keys: |
             deps-${{ runner.os }}-${{ matrix.build-config }}-
-
-      - name: Initialize CodeQL
-        if: matrix.build-config == 'Debug'
-        uses: github/codeql-action/init@v4.39.7
-        with:
-          languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
 
       - name: Install OpenCppCoverage # Needed to generate coverage
         if: matrix.language == 'c-cpp' && matrix.build-config == 'Debug'
@@ -209,28 +293,6 @@ jobs:
           name: coverage-report
           path: ${{ env.COVERAGE_RESULTS_DIR }}
           retention-days: 7
-
-      - name: Perform CodeQL Analysis
-        if: matrix.build-config == 'Debug'
-        uses: github/codeql-action/analyze@v4.39.7
-        with:
-          category: /language:${{matrix.language}}
-          output: ${{ github.workspace }}/results/codeql
-          upload: failure-only
-      - name: Filter CPP SARIF to exclude build directory
-        if: matrix.language == 'c-cpp' && matrix.build-config == 'Debug'
-        uses: advanced-security/filter-sarif@v1.1
-        with:
-          input: ${{ github.workspace }}/results/codeql/cpp.sarif
-          output: ${{ github.workspace }}/results/codeql/cpp.sarif
-          patterns: |
-            -build/**
-            -.vendor/**
-      - name: Upload CodeQL SARIF
-        if: matrix.build-config == 'Debug'
-        uses: github/codeql-action/upload-sarif@v4.39.7
-        with:
-          sarif_file: ${{ github.workspace }}/results/codeql
 
       - name: Authenticate to SonarCloud
         if: matrix.language == 'c-cpp' && matrix.build-config == 'Debug'
