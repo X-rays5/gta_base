@@ -24,6 +24,7 @@ jobs:
       contents: write
       checks: write
       pull-requests: write
+      id-token: write
 
     env:
       BUILD_DIR: ${{ github.workspace }}/build
@@ -203,12 +204,16 @@ jobs:
 #        with:
 #          sarif_file: ${{ github.workspace }}/results/codeql
 
+      - name: Authenticate to SonarCloud
+        if: matrix.language == 'c-cpp' && matrix.build-config == 'Debug'
+        uses: SonarSource/sonarqube-auth-action@v1
+        id: sonar-auth
+
       - name: Run SonarCloud scan
         if: matrix.language == 'c-cpp' && matrix.build-config == 'Debug'
         uses: SonarSource/sonarqube-scan-action@v9.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: |
             -Dsonar.cfamily.compile-commands=${{ env.BUILD_WRAPPER_OUT_DIR }}/compile_commands.json -Dsonar.scm.provider=git -Dsonar.cfamily.cobertura.reportPaths=build/coverage/coverage.xml
