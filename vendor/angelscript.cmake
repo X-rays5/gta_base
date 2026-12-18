@@ -16,6 +16,17 @@ add_subdirectory(
         ${CMAKE_CURRENT_BINARY_DIR}/angelscript
 )
 
+# Upstream unconditionally defines ANGELSCRIPT_EXPORT, which turns AS_API into __declspec(dllexport)
+# even for the static build. Those directives are embedded in angelscript.lib and leak into the export
+# table of anything that links it (such as menu.dll). A static library must leave AS_API empty.
+if(NOT BUILD_SHARED_LIBS)
+    get_target_property(_angelscript_compile_definitions angelscript COMPILE_DEFINITIONS)
+    if(_angelscript_compile_definitions)
+        list(REMOVE_ITEM _angelscript_compile_definitions ANGELSCRIPT_EXPORT -DANGELSCRIPT_EXPORT)
+        set_property(TARGET angelscript PROPERTY COMPILE_DEFINITIONS "${_angelscript_compile_definitions}")
+    endif()
+endif()
+
 # PUBLIC, not PRIVATE: this file is included from asjit, which owns the engine build and re-exports
 # it. PRIVATE here would stop the engine library, the add-on headers and AS_USE_NAMESPACE all at
 # asjit's own target, and nothing downstream would see them.
